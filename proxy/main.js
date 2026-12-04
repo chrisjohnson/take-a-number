@@ -245,7 +245,8 @@ export async function startProxy({
       // only: a non-streaming response arrives in one piece, so there is nothing
       // to watch until it is over. From the moment the request goes out until the
       // first token comes back the call is in PREFILL.
-      const progress = stream ? createProgressReporter({ client, leaseId }) : null;
+      // An unmapped model (source 'unlimited') has no queue to chart.
+      const progress = stream && decision.source !== 'unlimited' ? createProgressReporter({ client, leaseId }) : null;
       let counter = null;
       progress?.prefill();
       await forward(req, res, body, { ...up, agent }, {
@@ -254,7 +255,10 @@ export async function startProxy({
         onResponse: (upstreamRes) => {
           // Only an SSE body is a token stream; an upstream error (JSON 4xx/5xx)
           // is not, and stays "prefill" until the lease is released.
-          if (progress !== null && String(upstreamRes.headers['content-type'] ?? '').includes('text/event-stream')) {
+          // A compressed body cannot be read as text, so it is not counted either.
+          const sse = String(upstreamRes.headers['content-type'] ?? '').includes('text/event-stream');
+          const plain = !upstreamRes.headers['content-encoding'] || upstreamRes.headers['content-encoding'] === 'identity';
+          if (progress !== null && sse && plain) {
             counter = createTokenCounter();
           }
         },

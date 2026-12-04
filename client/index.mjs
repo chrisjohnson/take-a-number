@@ -240,15 +240,25 @@ export class TanClient {
       }
       const id = randomUUID();
       msg.id = id;
-      this.pending.set(id, { resolve, reject });
       const timer = setTimeout(() => {
         if (this.pending.delete(id)) reject(new TanError('TIMEOUT', 'request timed out'));
       }, 30000);
       if (typeof timer.unref === 'function') timer.unref();
+      this.pending.set(id, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
       try {
         this.socket.write(JSON.stringify(msg) + '\n');
       } catch (error) {
         this.pending.delete(id);
+        clearTimeout(timer);
         reject(new TanError('WRITE_FAILED', String(error?.message ?? error)));
       }
     });

@@ -251,3 +251,20 @@ test('chart.js reads no clock and touches no DOM of its own: now is always passe
   ];
   forbidden.forEach(([pattern, label]) => assert.ok(!pattern.test(src), `chart.js must not use ${label}`));
 });
+
+test('a stale frame keeps the tokens its open bucket already had instead of zeroing them', () => {
+  const t = tp({ open: { tokens: 50, elapsedMs: 200 } });
+  const s = buildSeries(t, { now: T0 + 2000, frameAge: HOLD_MS + 200, state: idle });
+  const slot = s.rate.length - Math.round((s.endAt - T0) / BM); // the bucket that was open at T0, first of the zeros scrolled in
+  assert.equal(s.rate[slot], 50 * (1000 / BM));
+  assert.equal(s.live, null);
+});
+
+test('holdMs lets a slower feed (polling fallback) keep trusting a frame', () => {
+  const t = tp({ tokens: new Array(N).fill(10), open: { tokens: 5, elapsedMs: 100 } });
+  const stale = buildSeries(t, { now: T0 + 1500, frameAge: 1500, state: idle });
+  assert.equal(stale.live, null, 'default hold: silence');
+  const patient = buildSeries(t, { now: T0 + 1500, frameAge: 1500, state: idle, holdMs: 3000 });
+  assert.notEqual(patient.live, null, 'patient hold: still the live estimate');
+  assert.equal(patient.endAt, T0);
+});

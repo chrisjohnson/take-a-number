@@ -385,3 +385,13 @@ test('configure accepts an unlimited queue (limit: Infinity) and still rejects b
     assert.throws(() => queues.configure([{ id: 'gpu-a', limit: bad }]), (error) => error.code === 'BAD_CONFIG', `limit ${String(bad)}`);
   }
 });
+
+test('progress reports applied only when something changed', () => {
+  const { queues } = make();
+  const { lease } = queues.acquire({ identityId: 'i1', model: 'small-dense' });
+  assert.equal(queues.progress(lease.id, { phase: 'prefill' }), true);
+  assert.equal(queues.progress(lease.id, { phase: 'prefill' }), false, 'already prefilling');
+  assert.equal(queues.progress(lease.id, { phase: 'decode' }), false, 'a decode phase without tokens changes nothing');
+  assert.equal(queues.progress(lease.id, {}), false);
+  assert.equal(queues.progress(lease.id, { tokens: 3 }), true);
+});

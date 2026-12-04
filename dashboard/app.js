@@ -213,7 +213,12 @@
       view.canvas.width = Math.round(w * dpr);
       view.canvas.height = Math.round(h * dpr);
     }
-    var model = lib.makeModel(view.entries, { now: now, frameAge: Date.now() - receivedAt });
+    var model = lib.makeModel(view.entries, {
+      now: now,
+      frameAge: Date.now() - receivedAt,
+      // Polling fallback delivers a frame every FALLBACK_POLL_MS; do not read the gap between polls as silence.
+      holdMs: pollTimer !== null ? FALLBACK_POLL_MS * 1.5 : lib.HOLD_MS,
+    });
     if (!model) return true;
     // The axis ceiling eases: it jumps up fast so nothing is clipped, and relaxes
     // slowly so one spike does not leave the line squashed forever, nor does a

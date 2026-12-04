@@ -110,3 +110,25 @@ test('authed daemon keeps /metrics open (no token, like the dashboard shell)', a
   assert.equal(res.status, 200);
   assert.match(await res.text(), /tan_up\{version="test"\} 1/);
 });
+
+test('POST /api/set-limits applies a small body that arrives with the request head, incl. unlimited', async () => {
+  const post = (payload) => fetch(`http://127.0.0.1:${openPort}/api/set-limits`, { method: 'POST', body: JSON.stringify(payload) });
+  let res = await post({ queues: [{ id: 'gpu-a', unlimited: true, models: ['small-dense'] }] });
+  assert.equal(res.status, 200);
+  let gpu = (await res.json()).queues.find((q) => q.id === 'gpu-a');
+  assert.equal(gpu.unlimited, true);
+  assert.equal(gpu.limit, null);
+  res = await post({ queues: [{ id: 'gpu-a', limit: 3, models: ['small-dense'] }] });
+  assert.equal(res.status, 200);
+  gpu = (await res.json()).queues.find((q) => q.id === 'gpu-a');
+  assert.equal(gpu.limit, 3);
+  assert.equal(gpu.unlimited, false);
+});
+
+test('POST /api/cancel and /api/force-release read a small body too', async () => {
+  for (const [path, body, key] of [['/api/cancel', { waiterId: 'nope' }, 'cancelled'], ['/api/force-release', { leaseId: 'nope' }, 'released']]) {
+    const res = await fetch(`http://127.0.0.1:${openPort}${path}`, { method: 'POST', body: JSON.stringify(body) });
+    assert.equal(res.status, 200, path);
+    assert.equal((await res.json())[key], false);
+  }
+});

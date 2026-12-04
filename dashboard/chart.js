@@ -59,9 +59,10 @@ export function niceCeil(value) {
  * @param {object} view
  * @param {number} view.now        current time in the DAEMON's clock (ms)
  * @param {number} [view.frameAge] ms since the frame this came from arrived
+ * @param {number} [view.holdMs] how long a silent frame is trusted before zeros scroll in (default HOLD_MS)
  * @param {{busy:boolean, prefilling:number}} [view.state] what the queue looks like right now
  */
-export function buildSeries(tp, { now, frameAge = 0, state = { busy: false, prefilling: 0 } }) {
+export function buildSeries(tp, { now, frameAge = 0, state = { busy: false, prefilling: 0 }, holdMs = HOLD_MS }) {
   const bm = tp.bucketMs;
   const perSec = 1000 / bm;
   const count = tp.tokens.length;
@@ -72,13 +73,15 @@ export function buildSeries(tp, { now, frameAge = 0, state = { busy: false, pref
   let live = null; // {at, rate}: the open bucket's running estimate, drawn at the edge
 
   const targetEnd = Math.floor(now / bm) * bm;
-  if (frameAge >= HOLD_MS && targetEnd > endAt) {
+  if (frameAge >= holdMs && targetEnd > endAt) {
     // The frame is old and the daemon said nothing since: no tokens have flowed
     // (a token report forces a frame within ~0.5 s). Scroll zeros in, carrying the
     // state the frame described — a call still held stays "busy".
     const add = Math.min(Math.round((targetEnd - endAt) / bm), count);
+    // The bucket that was open when the frame was cut keeps the tokens it had.
+    const carried = (tp.open?.tokens ?? 0) * perSec;
     for (let i = 0; i < add; i += 1) {
-      rate.push(0);
+      rate.push(i === 0 ? carried : 0);
       busy.push(state.busy ? 1 : 0);
       prefill.push(state.prefilling || 0);
     }
@@ -86,7 +89,7 @@ export function buildSeries(tp, { now, frameAge = 0, state = { busy: false, pref
     busy = busy.slice(add);
     prefill = prefill.slice(add);
     endAt = targetEnd;
-  } else if (frameAge < HOLD_MS && tp.open && count > 0) {
+  } else if (frameAge < holdMs && tp.open && count > 0) {
     // The bucket still filling: what it has so far, plus the previous rate for the
     // part not yet seen, so the edge eases instead of lurching on a partial count.
     const elapsed = Math.min(bm, Math.max(0, tp.open.elapsedMs));

@@ -70,7 +70,7 @@ before(async () => {
         // an OpenAI-style stream: role preamble, a prefill-sized pause, then
         // one content chunk per token, a usage trailer and [DONE]
         const frame = (delta) => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`;
-        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.writeHead(200, { 'content-type': 'text/event-stream', ...(upstreamState.encoding ? { 'content-encoding': upstreamState.encoding } : {}) });
         res.write(frame({ role: 'assistant', content: '' }));
         setTimeout(() => {
           let n = 0;
@@ -283,6 +283,19 @@ test('a streamed response reports prefill, then tokens, and the lease records it
   assert.equal(snap.throughput.total - before, 4, 'four content chunks = four tokens; the preamble, usage and [DONE] are not');
   const released = readAuditLines().filter((l) => l.event === 'released').at(-1);
   assert.equal(released.tokens, 4);
+  upstreamState.mode = 'echo';
+});
+
+test('a content-encoded SSE body is passed through but not counted as tokens', async () => {
+  upstreamState.mode = 'sse-tokens';
+  upstreamState.prefillMs = 20;
+  upstreamState.encoding = 'x-unknown'; // an encoding the client leaves alone, so the proxy sees opaque bytes
+  const before = gpuA(queues.snapshot()).throughput.total;
+  const res = await viaProxy({ body: { model: 'small-dense', stream: true, messages: [] } });
+  assert.equal(res.status, 200);
+  for (let i = 0; i < 40 && gpuA(queues.snapshot()).active.length > 0; i += 1) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(gpuA(queues.snapshot()).throughput.total, before);
+  upstreamState.encoding = undefined;
   upstreamState.mode = 'echo';
 });
 

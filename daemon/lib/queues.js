@@ -460,9 +460,11 @@ export class Queues {
     const count = Number.isFinite(tokens) && tokens > 0 ? Math.min(Math.floor(tokens), MAX_PROGRESS_TOKENS) : 0;
     this.#noteThroughput(bucket);
     const at = this.now();
+    let changed = false;
     if (phase === 'prefill' && lease.phase === undefined) {
       lease.phase = 'prefill';
       lease.prefillStartedAt = at;
+      changed = true;
     }
     if (count > 0) {
       if (lease.phase !== 'decode') {
@@ -471,8 +473,9 @@ export class Queues {
       }
       lease.tokens = (lease.tokens ?? 0) + count;
       bucket.throughput.addTokens(at, count);
+      changed = true;
     }
-    return true;
+    return changed;
   }
 
   forceRelease(leaseId) {
