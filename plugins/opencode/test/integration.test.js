@@ -10,6 +10,8 @@ import { Audit } from '../../../daemon/lib/audit.js';
 import { EventFeed, handleConnection } from '../../../daemon/lib/protocol.js';
 import { TanClient } from '../../../client/index.mjs';
 import { createGate } from '../gate.mjs';
+import { createSessionMeta } from '../session-meta.mjs';
+import { server } from '../index.mjs';
 
 const dir = mkdtempSync(join(tmpdir(), 'tan-oc-plugin-'));
 const sockPath = join(dir, 'tan.sock');
@@ -104,4 +106,205 @@ test('the gate rides on a grant whose token lapses: sweep frees the unclaimed le
   } finally {
     tan.close();
   }
+});
+
+// ------------------------------------------------------------------ naming
+
+/** The slice of the opencode SDK client the plugin reads (duck-typed). */
+function fakeSdk({ session, messages }) {
+  return {
+    session: {
+      get: async () => ({ data: session }),
+      messages: async () => ({ data: messages }),
+    },
+  };
+}
+
+function leaseOf(session) {
+  for (const queue of queues.snapshot().queues) {
+    const found = queue.active.find((entry) => entry.session === session);
+    if (found !== undefined) return found;
+  }
+  return null;
+}
+
+/** release() is fire-and-forget: give the daemon a moment to apply it. */
+async function leaseGone(session) {
+  for (let i = 0; i < 50; i += 1) {
+    if (leaseOf(session) === null) return true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
+}
+
+const TURN_2 = [
+  { info: { role: 'user', id: 'msg_1' } },
+  { info: { role: 'assistant', id: 'msg_a' } },
+  { info: { role: 'user', id: 'msg_2' } },
+];
+
+test('the daemon records dsh-style naming built from opencode session data', { timeout: 10_000 }, async () => {
+  const tan = pluginClient('oc');
+  try {
+    await tan.connect();
+    const meta = createSessionMeta({
+      client: fakeSdk({ session: { id: 'ses_named', title: 'Fix the deploy script' }, messages: TURN_2 }),
+    });
+    const { gate } = createGate({
+      tan,
+      instance: 'oc',
+      queues: [{ queue: 'apu', models: ['big-moe'] }],
+      describe: (args) => meta.describe(args),
+    });
+    const headers = await gate({ model: 'big-moe', provider: 'apu', sessionID: 'ses_named', agent: 'build', messageID: 'msg_2' });
+    assert.ok(headers['x-tan-claim'], 'naming must not disturb the claim path');
+    const lease = leaseOf('ses_named');
+    assert.ok(lease, 'the lease is live in the queue');
+    assert.equal(lease.kind, 'interactive-chat');
+    assert.equal(lease.sessionTitle, 'Fix the deploy script');
+    assert.equal(lease.turn, 2);
+    assert.equal(lease.description, 'interactive-chat · turn 2 · “Fix the deploy script”');
+    assert.deepEqual(lease.meta, { agent: 'build' });
+    // The claim still resolves the very same lease, and release frees the slot.
+    const claim = await tan.checkout({ model: 'big-moe', instance: 'oc', token: headers['x-tan-claim'] });
+    assert.equal(claim.leaseId, lease.leaseId);
+    tan.release(claim.leaseId);
+    assert.equal(await leaseGone('ses_named'), true, 'release frees the slot');
+  } finally {
+    tan.close();
+  }
+});
+
+test('a child session is recorded as a subagent call', { timeout: 10_000 }, async () => {
+  const tan = pluginClient('oc');
+  try {
+    await tan.connect();
+    const meta = createSessionMeta({
+      client: fakeSdk({
+        session: { id: 'ses_child', title: 'Research the codes (@general subagent)', parentID: 'ses_named' },
+        messages: [{ info: { role: 'user', id: 'msg_1' } }],
+      }),
+    });
+    const { gate } = createGate({
+      tan,
+      instance: 'oc',
+      queues: [{ queue: 'apu', models: ['big-moe'] }],
+      describe: (args) => meta.describe(args),
+    });
+    const headers = await gate({ model: 'big-moe', sessionID: 'ses_child', agent: 'general', messageID: 'msg_1' });
+    const lease = leaseOf('ses_child');
+    assert.equal(lease.kind, 'subagent');
+    assert.equal(lease.turn, 1);
+    assert.equal(lease.description, 'subagent · turn 1 · “Research the codes (@general subagent)”');
+    tan.release((await tan.checkout({ model: 'big-moe', instance: 'oc', token: headers['x-tan-claim'] })).leaseId);
+    assert.equal(await leaseGone('ses_child'), true);
+  } finally {
+    tan.close();
+  }
+});
+
+test('a broken SDK lookup still gates the call, with the generic description', { timeout: 10_000 }, async () => {
+  const tan = pluginClient('oc');
+  try {
+    await tan.connect();
+    const meta = createSessionMeta({
+      client: {
+        session: {
+          get: async () => {
+            throw new Error('opencode server went away');
+          },
+          messages: async () => {
+            throw new Error('opencode server went away');
+          },
+        },
+      },
+    });
+    const { gate } = createGate({
+      tan,
+      instance: 'oc',
+      queues: [{ queue: 'apu', models: ['big-moe'] }],
+      describe: (args) => meta.describe(args),
+    });
+    const headers = await gate({ model: 'big-moe', sessionID: 'ses_broken', agent: 'build', messageID: 'msg_1' });
+    const lease = leaseOf('ses_broken');
+    assert.ok(lease, 'the call was gated despite the failed lookup');
+    assert.equal(lease.kind, 'opencode');
+    assert.equal(lease.description, 'opencode · build');
+    assert.equal(lease.sessionTitle, null);
+    assert.equal(lease.turn, null);
+    tan.release((await tan.checkout({ model: 'big-moe', instance: 'oc', token: headers['x-tan-claim'] })).leaseId);
+    assert.equal(await leaseGone('ses_broken'), true);
+  } finally {
+    tan.close();
+  }
+});
+
+test('a hung SDK lookup is cut off and the call is gated anyway', { timeout: 10_000 }, async () => {
+  const tan = pluginClient('oc');
+  try {
+    await tan.connect();
+    const meta = createSessionMeta({
+      client: { session: { get: () => new Promise(() => {}), messages: () => new Promise(() => {}) } },
+      timeoutMs: 20,
+    });
+    const { gate } = createGate({
+      tan,
+      instance: 'oc',
+      queues: [{ queue: 'apu', models: ['big-moe'] }],
+      describeTimeoutMs: 50,
+      describe: (args) => meta.describe(args),
+    });
+    const started = Date.now();
+    const headers = await gate({ model: 'big-moe', sessionID: 'ses_hung', agent: 'build', messageID: 'msg_1' });
+    assert.ok(Date.now() - started < 2_000, 'the naming ceiling bounded the call');
+    const lease = leaseOf('ses_hung');
+    assert.equal(lease.description, 'opencode · build');
+    tan.release((await tan.checkout({ model: 'big-moe', instance: 'oc', token: headers['x-tan-claim'] })).leaseId);
+    assert.equal(await leaseGone('ses_hung'), true);
+  } finally {
+    tan.close();
+  }
+});
+
+test('the plugin entry maps the opencode hook input onto dsh-style fields', { timeout: 10_000 }, async () => {
+  const hooks = await server(
+    {
+      client: fakeSdk({
+        session: { id: 'ses_hook', title: 'Wire the hook' },
+        messages: [{ info: { role: 'user', id: 'msg_1' } }],
+      }),
+    },
+    { sock: sockPath, tcp: '127.0.0.1:1', instance: 'oc-hook', queues: [{ queue: 'apu', models: ['big-moe'] }] },
+  );
+  try {
+    const output = { headers: {} };
+    await hooks['chat.headers'](
+      { sessionID: 'ses_hook', agent: 'build', model: { id: 'big-moe', providerID: 'apu' }, message: { id: 'msg_1' } },
+      output,
+    );
+    assert.equal(output.headers['x-tan-client'], 'oc-hook');
+    assert.ok(output.headers['x-tan-claim'], 'the hook must carry a claim token');
+    const lease = leaseOf('ses_hook');
+    assert.equal(lease.kind, 'interactive-chat');
+    assert.equal(lease.sessionTitle, 'Wire the hook');
+    assert.equal(lease.turn, 1);
+    assert.equal(lease.description, 'interactive-chat · turn 1 · “Wire the hook”');
+    queues.forceRelease(lease.leaseId);
+    assert.equal(await leaseGone('ses_hook'), true);
+
+    // A title pushed on the bus is used without another lookup.
+    await hooks.event({ event: { type: 'session.updated', properties: { info: { id: 'ses_hook', title: 'Renamed by the bus' } } } });
+    await hooks['chat.headers'](
+      { sessionID: 'ses_hook', agent: 'build', model: { id: 'big-moe', providerID: 'apu' }, message: { id: 'msg_1' } },
+      { headers: {} },
+    );
+    assert.equal(leaseOf('ses_hook').sessionTitle, 'Renamed by the bus');
+  } finally {
+    queues.snapshot().queues.forEach((q) => q.active.forEach((a) => queues.forceRelease(a.leaseId)));
+    hooks.dispose();
+  }
+});
+
+test('the plugin entry is inert when disabled', async () => {
+  assert.deepEqual(await server({}, { enabled: false }), {});
 });

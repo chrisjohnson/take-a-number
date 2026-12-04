@@ -26,6 +26,49 @@ user interrupts inside the hook) — is bounded by the daemon's 30 s grant-TTL s
 a user interrupt; it is bounded by `acquireTimeoutMs` (default 10 min), after which
 the waiter is cancelled and the call passes through (the proxy then hard-queues it).
 
+## Card naming
+
+A card is named from the same fields dsh names its cards from, so the two harnesses
+look alike on the dashboard:
+
+| field          | where it comes from                                                                                     |
+| -------------- | ------------------------------------------------------------------------------------------------------- |
+| `kind`         | the agent when opencode is doing housekeeping (`title` → `set-title`, `compaction` → `compaction`), otherwise the session: `subagent` if it has a `parentID`, `compaction` while `time.compacting` is set, `interactive-chat` for a normal chat session (`opencode` when none of that could be read) |
+| `session`      | `chat.headers` input `sessionID`                                                                        |
+| `sessionTitle` | `client.session.get` → `title` (opencode's own generated title; the `New session - …` placeholder does not count) |
+| `turn`         | ordinal of the current user message: `client.session.messages` → index of `chat.headers` input `message.id` among the user messages |
+| `description`  | dsh's composition: `kind · turn N · “title”`, clamped to 160 chars                                       |
+| `provider`     | `chat.headers` input `model.providerID`                                                                  |
+| `meta`         | `{ agent }` — the opencode agent (`build`, `plan`, `general`, …), which the old generic label carried     |
+
+Before / after for the same call:
+
+```
+opencode · build
+interactive-chat · turn 3 · “Amanda Ohio carport solar permitting”
+```
+
+A subagent's first call reads `subagent · turn 1 · “Research Ohio carport codes (@general
+subagent)”`, and opencode's own title call on a queued small model reads
+`set-title · turn 3 · “Amanda Ohio carport solar permitting”`.
+
+`naming.mjs` reimplements dsh's `composeDescription` locally (this repo has zero
+runtime dependencies, so `dsh-plugins` cannot be imported) and its tests assert the
+byte-identical output for dsh's documented examples.
+
+### Naming is disposable
+
+Every lookup goes through the SDK client opencode hands the plugin (`input.client`),
+duck-typed so nothing is imported. It is cached per session — a title once (re-read
+after `titleTtlMs`, or filled for free from the `session.updated` bus event the plugin
+folds in via the `event` hook) and a turn once per user message — and the whole round
+is bounded by `metaTimeoutMs` (default **250 ms**): a slow, failing, or absent client
+costs at most that much, then the call proceeds with whatever is already cached.
+Nothing known yet means the generic `opencode · <agent>` description, exactly as
+before. A failed lookup backs off (`titleRetryMs` / `turnRetryMs`) so a broken server
+costs one call rather than every call, and a lookup that ran past its ceiling is
+aborted rather than left to pile up.
+
 ## Configure
 
 ```jsonc
@@ -56,6 +99,7 @@ Options (all optional):
 | `sock` | `/run/take-a-number/tan.sock` | daemon UDS |
 | `tcp` | `127.0.0.1:4100` | daemon TCP fallback |
 | `acquireTimeoutMs` | `600000` | bounded wait for a grant while queued |
+| `metaTimeoutMs` | `250` | hard ceiling on the session title/turn lookup before a call is gated |
 
 The provider `baseURL` must point at the admission proxy (e.g.
 `http://127.0.0.1:4140/v1`), not litellm directly — the proxy is what claims and
@@ -67,6 +111,9 @@ releases the lease.
 node --test plugins/opencode/test/*.test.js
 ```
 
-`gate.test.js` is pure unit tests against a fake client; `integration.test.js` runs
-the gate against a real UDS daemon (acquire → token → proxy-style checkout → release,
-queueing behind a hold, grant-TTL sweep).
+`gate.test.js` is pure unit tests against a fake client; `naming.test.js` pins the
+description format to dsh's documented examples; `session-meta.test.js` drives the
+title/turn lookup against a fake SDK client (cache, cooldown, malformed answers,
+stalls and aborts); `integration.test.js` runs the gate against a real UDS daemon
+(acquire → token → proxy-style checkout → release, queueing behind a hold, grant-TTL
+sweep, and the dsh-style fields the daemon actually records).
