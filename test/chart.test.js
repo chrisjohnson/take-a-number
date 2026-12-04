@@ -320,3 +320,23 @@ test('the ceiling converges exactly onto the target and handles a cold start', (
   assert.equal(s.yMax, 100);
   assert.deepEqual(easeCeiling({ yMax: 0, lowSince: null }, 42, 33, 0), { yMax: 42, lowSince: null });
 });
+
+test('a cold view starts at the data\'s scale instead of sweeping up from 10', () => {
+  assert.equal(easeCeiling({ yMax: null, lowSince: null }, 500, 33, 0).yMax, 500);
+});
+
+test('a big jump up clears within about half a second', () => {
+  const s = runCeiling({ yMax: 10, lowSince: null }, 1000, 600);
+  assert.ok(s.yMax > 900, `yMax ${s.yMax}`);
+});
+
+test('a wall-clock step backwards does not freeze the fall', () => {
+  let s = easeCeiling({ yMax: 100, lowSince: null }, 50, 33, 3_600_000);
+  s = runCeiling(s, 50, CEIL_HOLD_MS + 1000, 0); // clock jumped back an hour
+  assert.ok(s.yMax < 100, `yMax ${s.yMax}`);
+});
+
+test('non-finite or non-positive targets leave the state alone', () => {
+  const state = { yMax: 80, lowSince: null };
+  for (const bad of [NaN, Infinity, 0, -5, undefined]) assert.deepEqual(easeCeiling(state, bad, 33, 0), state);
+});

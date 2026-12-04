@@ -56,7 +56,7 @@ export function niceCeil(value) {
 // when a tall peak scrolls off the left edge the target halves in one step and
 // the whole line would visibly inflate. Growing must be quick (never clip a live
 // peak for long); shrinking must be slow and patient.
-export const CEIL_RISE_MS = 350; // time constant when the ceiling has to go up
+export const CEIL_RISE_MS = 150; // time constant when the ceiling has to go up
 export const CEIL_HOLD_MS = 5000; // a lower ceiling must stay wanted this long before it starts to relax
 export const CEIL_FALL_MS = 9000; // time constant while relaxing
 
@@ -73,7 +73,9 @@ export const CEIL_FALL_MS = 9000; // time constant while relaxing
  */
 export function easeCeiling(state, target, dtMs, nowMs) {
   let { yMax, lowSince } = state;
-  if (!(yMax > 0)) return { yMax: target, lowSince: null };
+  if (!(target > 0) || !Number.isFinite(target)) return state; // never let a bad reading poison the axis
+  if (!(yMax > 0)) return { yMax: target, lowSince: null }; // cold start: begin at the right scale, not at 10
+  if (lowSince !== null && nowMs < lowSince) lowSince = nowMs; // the clock stepped back: restart the hold
   const dt = Math.max(1, dtMs);
   let tau;
   if (target >= yMax) {
