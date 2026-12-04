@@ -69,7 +69,7 @@ export class Queues {
     for (const entry of queues) {
       if (typeof entry.id !== 'string' || entry.id === '') throw new TanError('BAD_CONFIG', 'queue entry needs an id');
       const limit = entry.limit === Infinity ? Infinity : Number(entry.limit);
-      if (!Number.isFinite(limit) || limit < 1) throw new TanError('BAD_CONFIG', `queue "${entry.id}" limit must be a number >= 1`);
+      if (limit !== Infinity && (!Number.isFinite(limit) || limit < 1)) throw new TanError('BAD_CONFIG', `queue "${entry.id}" limit must be a number >= 1`);
       const bucket = this.buckets.get(entry.id) ?? {
         id: entry.id,
         limit,
