@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { ema, niceCeil, buildSeries, makeModel, drawChart, rgba, HOLD_MS } from '../dashboard/chart.js';
+import { ema, niceCeil, easeCeiling, CEIL_HOLD_MS, buildSeries, makeModel, drawChart, rgba, HOLD_MS } from '../dashboard/chart.js';
 import { createSimulator } from '../dashboard/sim.js';
 
 const T0 = 1_700_000_000_000;
@@ -267,4 +267,56 @@ test('holdMs lets a slower feed (polling fallback) keep trusting a frame', () =>
   const patient = buildSeries(t, { now: T0 + 1500, frameAge: 1500, state: idle, holdMs: 3000 });
   assert.notEqual(patient.live, null, 'patient hold: still the live estimate');
   assert.equal(patient.endAt, T0);
+});
+
+// --- axis ceiling easing -------------------------------------------------------------
+
+/** Run the easing for `ms` of 33 ms frames with a constant target. */
+function runCeiling(state, target, ms, t0 = 0) {
+  let s = state;
+  for (let t = 0; t < ms; t += 33) s = easeCeiling(s, target, 33, t0 + t);
+  return s;
+}
+
+test('the ceiling grows fast: a new peak is fully on screen within about a second', () => {
+  const s = runCeiling({ yMax: 50, lowSince: null }, 100, 1200);
+  assert.ok(s.yMax > 95, `yMax ${s.yMax}`);
+});
+
+test('a peak scrolling off does not move the ceiling at all until the hold has passed', () => {
+  const s = runCeiling({ yMax: 100, lowSince: null }, 50, CEIL_HOLD_MS - 100);
+  assert.equal(s.yMax, 100);
+});
+
+test('after the hold the ceiling relaxes slowly: a halving takes well over ten seconds', () => {
+  let s = runCeiling({ yMax: 100, lowSince: null }, 50, CEIL_HOLD_MS);
+  const afterHold = runCeiling(s, 50, 5000, CEIL_HOLD_MS);
+  assert.ok(afterHold.yMax > 70, `5 s into the fall: ${afterHold.yMax}`);
+  const later = runCeiling(afterHold, 50, 10000, CEIL_HOLD_MS + 5000);
+  assert.ok(later.yMax > 50 && later.yMax < afterHold.yMax, `monotone toward the target: ${later.yMax}`);
+});
+
+test('the fall is smooth: no frame changes the ceiling by more than 1%', () => {
+  let s = { yMax: 100, lowSince: null };
+  let t = 0;
+  for (; t < CEIL_HOLD_MS; t += 33) s = easeCeiling(s, 20, 33, t);
+  for (let i = 0; i < 900; i += 1, t += 33) {
+    const next = easeCeiling(s, 20, 33, t);
+    assert.ok(Math.abs(next.yMax / s.yMax - 1) < 0.01, `frame step ${next.yMax / s.yMax}`);
+    s = next;
+  }
+});
+
+test('the patience clock restarts when the data asks for room again', () => {
+  let s = runCeiling({ yMax: 100, lowSince: null }, 50, CEIL_HOLD_MS - 500);
+  s = runCeiling(s, 100, 66, CEIL_HOLD_MS - 500); // a new peak arrives
+  assert.equal(s.lowSince, null);
+  s = runCeiling(s, 50, CEIL_HOLD_MS - 500, CEIL_HOLD_MS); // the lull starts over
+  assert.equal(s.yMax, 100);
+});
+
+test('the ceiling converges exactly onto the target and handles a cold start', () => {
+  const s = runCeiling({ yMax: 10, lowSince: null }, 100, 8000);
+  assert.equal(s.yMax, 100);
+  assert.deepEqual(easeCeiling({ yMax: 0, lowSince: null }, 42, 33, 0), { yMax: 42, lowSince: null });
 });

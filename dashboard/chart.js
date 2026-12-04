@@ -52,6 +52,43 @@ export function niceCeil(value) {
   return step * base;
 }
 
+// Axis-ceiling easing. The ceiling follows the biggest value in the window, so
+// when a tall peak scrolls off the left edge the target halves in one step and
+// the whole line would visibly inflate. Growing must be quick (never clip a live
+// peak for long); shrinking must be slow and patient.
+export const CEIL_RISE_MS = 350; // time constant when the ceiling has to go up
+export const CEIL_HOLD_MS = 5000; // a lower ceiling must stay wanted this long before it starts to relax
+export const CEIL_FALL_MS = 9000; // time constant while relaxing
+
+/**
+ * Ease an axis ceiling toward `target`. Pure: pass the previous state back in.
+ * Moves in log space, so a halving looks as fast as a doubling and the line's
+ * apparent size changes at a steady rate.
+ *
+ * @param {{yMax:number, lowSince:number|null}} state
+ * @param {number} target  the ceiling the data currently asks for
+ * @param {number} dtMs    time since the last call
+ * @param {number} nowMs   any monotonic clock (used only for the hold)
+ * @returns {{yMax:number, lowSince:number|null}}
+ */
+export function easeCeiling(state, target, dtMs, nowMs) {
+  let { yMax, lowSince } = state;
+  if (!(yMax > 0)) return { yMax: target, lowSince: null };
+  const dt = Math.max(1, dtMs);
+  let tau;
+  if (target >= yMax) {
+    lowSince = null; // the data wants as much or more room again: restart the patience clock
+    tau = CEIL_RISE_MS;
+  } else {
+    if (lowSince === null) lowSince = nowMs;
+    if (nowMs - lowSince < CEIL_HOLD_MS) return { yMax, lowSince };
+    tau = CEIL_FALL_MS;
+  }
+  const next = Math.exp(Math.log(yMax) + (Math.log(target) - Math.log(yMax)) * (1 - Math.exp(-dt / tau)));
+  if (Math.abs(Math.log(next / target)) < 0.002) return { yMax: target, lowSince };
+  return { yMax: next, lowSince };
+}
+
 /**
  * One queue's `throughput` ring -> aligned arrays, newest last, plus the live edge.
  *
@@ -435,5 +472,5 @@ export function drawChart(ctx, W, H, model, view) {
 // Browser surface: dashboard/index.html loads this as a module script and the
 // classic-script app.js reaches it through window.TAN_CHART.
 if (typeof window !== 'undefined') {
-  window.TAN_CHART = { buildSeries, makeModel, drawChart, ema, niceCeil, rgba, HOLD_MS, SMOOTH_MS };
+  window.TAN_CHART = { buildSeries, makeModel, drawChart, ema, niceCeil, easeCeiling, rgba, HOLD_MS, SMOOTH_MS };
 }
