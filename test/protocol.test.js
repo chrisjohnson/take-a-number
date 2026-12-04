@@ -404,3 +404,46 @@ test('lease audit events carry the identity, not just its id', async () => {
     assert.ok(line.pid !== undefined, `${event} carries the identity pid`);
   }
 });
+
+test('progress: reports prefill then tokens for a held lease, shows in status, and is not audited', async () => {
+  const s = await registered();
+  const lease = await s.request('acquire', { model: 'small-dense', description: 'progress test' });
+  assert.equal(lease.status, 'granted');
+  const auditedBefore = readAudit().length;
+
+  assert.equal((await s.request('progress', { leaseId: lease.leaseId, phase: 'prefill' })).applied, true);
+  let status = await s.request('status');
+  assert.equal(status.queues[0].active[0].phase, 'prefill');
+
+  assert.equal((await s.request('progress', { leaseId: lease.leaseId, tokens: 12 })).applied, true);
+  status = await s.request('status');
+  assert.equal(status.queues[0].active[0].phase, 'decode');
+  assert.equal(status.queues[0].active[0].tokens, 12);
+  assert.equal(status.queues[0].throughput.open.tokens + status.queues[0].throughput.tokens.reduce((a, b) => a + b, 0) >= 12, true);
+  assert.equal(readAudit().length, auditedBefore, 'high-rate telemetry stays out of the audit log');
+
+  await s.request('release', { leaseId: lease.leaseId });
+  assert.equal((await s.request('progress', { leaseId: lease.leaseId, tokens: 1 })).applied, false, 'released lease: ignored, not an error');
+  s.raw.destroy();
+});
+
+test('progress: malformed reports are rejected without touching the lease', async () => {
+  const s = await registered();
+  const lease = await s.request('acquire', { model: 'small-dense' });
+  await s.request('progress', {}).then(() => assert.fail('needs a leaseId'), (e) => assert.match(e.message, /BAD_REQUEST/));
+  await s.request('progress', { leaseId: lease.leaseId, tokens: -1 }).then(() => assert.fail('negative'), (e) => assert.match(e.message, /BAD_REQUEST/));
+  await s.request('progress', { leaseId: lease.leaseId, tokens: 1.5 }).then(() => assert.fail('fractional'), (e) => assert.match(e.message, /BAD_REQUEST/));
+  await s.request('progress', { leaseId: lease.leaseId, phase: 'sleeping' }).then(() => assert.fail('phase'), (e) => assert.match(e.message, /BAD_REQUEST/));
+  const status = await s.request('status');
+  assert.equal(status.queues[0].active[0].tokens, 0);
+  s.raw.destroy();
+});
+
+function readAudit() {
+  const lines = [];
+  for (const name of readdirSync(audit.dir)) {
+    if (!name.endsWith('.jsonl')) continue;
+    for (const raw of readFileSync(join(audit.dir, name), 'utf8').split('\n')) if (raw.trim() !== '') lines.push(raw);
+  }
+  return lines;
+}

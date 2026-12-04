@@ -266,3 +266,111 @@ test('sim.js is a zero-dependency pure module (no imports, no DOM, no network, n
     assert.equal(line, -1, `sim.js must not touch ${label} (found on line ${line + 1})`);
   });
 });
+
+// --- throughput: the tok/s graph's data -------------------------------------------
+
+test('a simulated queue carries the same throughput shape as the real daemon', () => {
+  const real = daemonFrame(T0).queues[0].throughput;
+  const sim = simFrame(7, T0 + 1000).queues[0].throughput;
+  assert.deepEqual(keysOf(sim), keysOf(real));
+  assert.deepEqual(keysOf(sim.open), keysOf(real.open));
+  assert.equal(sim.bucketMs, real.bucketMs);
+  for (const key of ['tokens', 'busy', 'prefill']) assert.equal(sim[key].length, real[key].length, `${key} spans the same window`);
+  assert.equal(sim.endAt % sim.bucketMs, 0, 'buckets are wall-clock aligned');
+});
+
+test('a simulated lease carries the same generation fields as a daemon lease', () => {
+  const real = daemonFrame(T0).queues.flatMap((q) => q.active)[0];
+  const sim = simFrame(7, T0 + 1000).queues.flatMap((q) => q.active)[0];
+  assert.deepEqual(keysOf(sim), keysOf(real));
+});
+
+test('the first frame already has a full, lived-in window of throughput', () => {
+  const frame = simFrame(7, T0 + 1000);
+  frame.queues.forEach((queue) => {
+    const tp = queue.throughput;
+    assert.ok(tp.tokens.filter((n) => n > 0).length > 120, `${queue.id}: most of the window carries tokens`);
+    assert.ok(tp.tokens.every((n) => Number.isInteger(n) && n >= 0));
+    assert.ok(tp.busy.every((f) => f >= 0 && f <= 1));
+    assert.ok(tp.prefill.some((p) => p > 0), `${queue.id}: the past includes prefill`);
+  });
+});
+
+test('tok/s is plausible, and decode dips while a call is prefilling', () => {
+  const sim = createSimulator({ seed: 9, now: T0 });
+  let frame;
+  for (let t = T0 + 1000; t <= T0 + 300_000; t += 1000) frame = sim.tick(t);
+  const strix = frame.queues.find((q) => q.id === 'strix-apu').throughput;
+  const rate = (i) => strix.tokens[i] * (1000 / strix.bucketMs);
+  const during = [];
+  const clear = [];
+  strix.tokens.forEach((tokens, i) => {
+    if (tokens === 0) return; // idle buckets say nothing about prefill stalls
+    (strix.prefill[i] > 0.5 ? during : clear).push(rate(i));
+  });
+  const mean = (list) => list.reduce((a, b) => a + b, 0) / list.length;
+  assert.ok(during.length > 3 && clear.length > 3, `need both populations (${during.length}/${clear.length})`);
+  assert.ok(mean(during) < mean(clear), `prefill should starve decode (${mean(during).toFixed(1)} vs ${mean(clear).toFixed(1)} tok/s)`);
+  assert.ok(mean(clear) > 5 && mean(clear) < 200, `a believable rate, got ${mean(clear).toFixed(1)}`);
+});
+
+test('the window scrolls: endAt only moves forward, in whole buckets, and the totals only grow', () => {
+  const sim = createSimulator({ seed: 4, now: T0 });
+  let prev = sim.tick(T0 + 1000);
+  for (let t = T0 + 2000; t <= T0 + 60_000; t += 1000) {
+    const frame = sim.tick(t);
+    frame.queues.forEach((queue, i) => {
+      const before = prev.queues[i].throughput;
+      const after = queue.throughput;
+      assert.equal((after.endAt - before.endAt) % after.bucketMs, 0);
+      assert.ok(after.endAt > before.endAt);
+      assert.ok(after.total >= before.total);
+      // what was the newest complete bucket is still in the window, one slot older per step
+      const shift = (after.endAt - before.endAt) / after.bucketMs;
+      assert.deepEqual(after.tokens.slice(0, -shift), before.tokens.slice(shift), 'history is stable once complete');
+    });
+    prev = frame;
+  }
+});
+
+test('leases report a phase and token count that only move forward; non-text calls report none', () => {
+  const sim = createSimulator({ seed: 17, now: T0 });
+  const seen = new Map();
+  let nullPhase = 0;
+  let prefills = 0;
+  let decodes = 0;
+  for (let t = T0 + 1000; t <= T0 + 400_000; t += 1000) {
+    sim.tick(t).queues.forEach((queue) => queue.active.forEach((lease) => {
+      const earlier = seen.get(lease.leaseId);
+      if (earlier) {
+        assert.ok(lease.tokens >= earlier.tokens, 'tokens never shrink');
+        if (earlier.phase === 'decode') assert.equal(lease.phase, 'decode', 'decode does not go back to prefill');
+      }
+      seen.set(lease.leaseId, lease);
+      if (lease.phase === null) { nullPhase += 1; assert.equal(lease.tokens, 0); assert.equal(lease.decodeStartedAt, null); }
+      if (lease.phase === 'prefill') { prefills += 1; assert.equal(lease.tokens, 0); assert.equal(lease.decodeStartedAt, null); }
+      if (lease.phase === 'decode') { decodes += 1; assert.ok(lease.decodeStartedAt >= lease.prefillStartedAt); }
+    }));
+  }
+  assert.ok(nullPhase > 0 && prefills > 0 && decodes > 0, `every phase occurs (${nullPhase}/${prefills}/${decodes})`);
+});
+
+test('simulated throughput is deterministic for a seed and tick sequence', () => {
+  const run = () => {
+    const sim = createSimulator({ seed: 55, now: T0 });
+    return [1000, 2000, 7000, 31000].map((ms) => sim.tick(T0 + ms).queues.map((q) => q.throughput));
+  };
+  assert.deepEqual(run(), run());
+});
+
+test('a long gap between ticks (a hidden tab) does not hang or corrupt the window', () => {
+  const sim = createSimulator({ seed: 6, now: T0 });
+  sim.tick(T0 + 1000);
+  const frame = sim.tick(T0 + 3 * 3_600_000);
+  frame.queues.forEach((queue) => {
+    const tp = queue.throughput;
+    assert.equal(tp.tokens.length, 240);
+    assert.ok(tp.tokens.every((n) => Number.isInteger(n) && n >= 0));
+    assert.equal(tp.endAt, Math.floor((T0 + 3 * 3_600_000) / tp.bucketMs) * tp.bucketMs);
+  });
+});

@@ -365,3 +365,33 @@ test('release invalidates the outstanding claim token for that lease', () => {
   queues.release(grant.lease.id, 'identity_down');
   assert.equal(queues.checkout({ model: 'small-dense', instance: 'lab-a', token }), null);
 });
+
+test('configure accepts an unlimited queue (limit: Infinity) and still rejects bad limits', () => {
+  const { queues } = make();
+  queues.configure([
+    { id: 'gpu-a', limit: Infinity, models: ['small-dense'] },
+    { id: 'gpu-b', limit: 2, models: ['medium-dense'] },
+  ]);
+  const grants = [];
+  for (let i = 0; i < 5; i += 1) grants.push(queues.acquire({ identityId: `i${i}`, model: 'small-dense' }));
+  assert.ok(grants.every((g) => g.status === 'granted'), 'an unlimited queue never queues');
+  const snap = queues.snapshot().queues.find((q) => q.id === 'gpu-a');
+  assert.equal(snap.limit, null);
+  assert.equal(snap.unlimited, true);
+  assert.equal(snap.active.length, 5);
+  // the unlimited flag survives through a reconfigure back to a finite limit
+  queues.configure([{ id: 'gpu-a', limit: 1, models: ['small-dense'] }]);
+  for (const bad of [0, -1, NaN, 'x', undefined, null, -Infinity]) {
+    assert.throws(() => queues.configure([{ id: 'gpu-a', limit: bad }]), (error) => error.code === 'BAD_CONFIG', `limit ${String(bad)}`);
+  }
+});
+
+test('progress reports applied only when something changed', () => {
+  const { queues } = make();
+  const { lease } = queues.acquire({ identityId: 'i1', model: 'small-dense' });
+  assert.equal(queues.progress(lease.id, { phase: 'prefill' }), true);
+  assert.equal(queues.progress(lease.id, { phase: 'prefill' }), false, 'already prefilling');
+  assert.equal(queues.progress(lease.id, { phase: 'decode' }), false, 'a decode phase without tokens changes nothing');
+  assert.equal(queues.progress(lease.id, {}), false);
+  assert.equal(queues.progress(lease.id, { tokens: 3 }), true);
+});

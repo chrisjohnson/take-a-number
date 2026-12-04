@@ -25,9 +25,16 @@
  * simulated dashboard looks like the real one.
  */
 export const DEFAULT_QUEUES = [
-  { id: 'r9700-egpu', limit: 1, models: ['medium-dense', 'medium-moe'] },
-  { id: 'strix-apu', limit: 3, models: ['small-dense', 'big-moe', 'small-moe', 'image-gen'] },
+  { id: 'r9700-egpu', limit: 1, models: ['medium-dense', 'medium-moe'], tokPerSec: 44 },
+  { id: 'strix-apu', limit: 3, models: ['small-dense', 'big-moe', 'small-moe', 'image-gen'], tokPerSec: 15 },
 ];
+
+// The throughput window, mirrored from daemon/lib/throughput.js: 240 buckets of
+// 500 ms, aligned to the wall clock. (Duplicated rather than imported because this
+// file must stay import-free to load in a browser; test/sim.test.js pins the
+// shape against the daemon's real snapshot.)
+export const BUCKET_MS = 500;
+export const BUCKETS = 240;
 
 /**
  * Advance a duration that was measured from a frame. `baseMs` is the value the
@@ -135,6 +142,13 @@ export function createSimulator(options = {}) {
 
   const startedAt = start - uptimeMs;
 
+  // Throughput lives on its own RNG stream so adding it did not disturb the world
+  // (arrivals, identities, durations) the rest of the simulator produces per seed.
+  const trng = createRng((Number.isFinite(options.seed) ? options.seed : 0x5eed) ^ 0x7a11c0de);
+  const trand = (min, max) => min + trng() * (max - min);
+  const tpick = (list) => list[Math.min(list.length - 1, Math.floor(trng() * list.length))];
+  const hash = (text) => { let h = 7; for (let i = 0; i < text.length; i += 1) h = (h * 31 + text.charCodeAt(i)) >>> 0; return h; };
+
   const identities = [];
   for (let i = 0; i < identityCount; i += 1) {
     const pool = HARNESS_POOL[i % HARNESS_POOL.length];
@@ -170,9 +184,26 @@ export function createSimulator(options = {}) {
     };
   }
 
-  function makeLease(queue, at) {
+  // What a call does with the GPU. Chat and reasoning calls prefill, then stream
+  // tokens; embeddings and image generation hold a slot but never stream text, so
+  // (like the real proxy, which only watches SSE token streams) they report no
+  // phase and no tokens.
+  function traits(kind) {
+    const produces = kind === 'chat' || kind === 'reason';
     return {
-      ...fields(),
+      produces,
+      prefillMs: produces ? Math.round(trand(1200, kind === 'reason' ? 11000 : 8000) / 100) * 100 : 0,
+      wobble: trand(0, Math.PI * 2),
+      tokens: 0,
+      tokenFrac: 0,
+    };
+  }
+
+  function makeLease(queue, at) {
+    const base = fields();
+    return {
+      ...base,
+      ...traits(base.kind),
       leaseId: uuid(rng),
       model: pick(queue.models),
       startedAt: at,
@@ -202,8 +233,92 @@ export function createSimulator(options = {}) {
       nextArrivalAt: start + int(1, 9) * 1000,
       history: new Array(60).fill(0),
       historyAt: start,
+      // tokens/sec one stream manages on this queue alone
+      tokPerSec: Number.isFinite(spec.tokPerSec) && spec.tokPerSec > 0 ? spec.tokPerSec : 14 + (hash(spec.id) % 30),
+      tp: {
+        endAt: Math.floor(start / BUCKET_MS) * BUCKET_MS,
+        tokens: new Array(BUCKETS).fill(0),
+        busy: new Array(BUCKETS).fill(0),
+        prefill: new Array(BUCKETS).fill(0),
+        cur: { tokens: 0, busyMs: 0, prefillMs: 0 },
+        genAt: start,
+        total: 0,
+      },
     };
   });
+
+  // --- throughput model ---------------------------------------------------------
+  // Aggregate decode speed grows sub-linearly with concurrency (each extra stream
+  // adds less than the last), and while ANY call on the queue is prefilling the
+  // others' decode is starved — the dips you see in the real graph.
+
+  function step(queue, calls, a, b) {
+    const tp = queue.tp;
+    const span = b - a;
+    let busy = 0;
+    let prefillMs = 0;
+    const decoders = [];
+    calls.forEach((call) => {
+      const lo = Math.max(a, call.startedAt);
+      const hi = Math.min(b, call.finishAt);
+      if (hi <= lo) return;
+      busy = Math.max(busy, hi - lo);
+      if (!call.produces) return;
+      const prefillEnd = call.startedAt + call.prefillMs;
+      const prefillHi = Math.min(hi, prefillEnd);
+      if (prefillHi > lo) prefillMs += prefillHi - lo;
+      const decodeLo = Math.max(lo, prefillEnd);
+      if (hi > decodeLo) decoders.push({ call, ms: hi - decodeLo });
+    });
+    if (decoders.length > 0) {
+      const share = (queue.tokPerSec * Math.pow(decoders.length, 0.78)) / decoders.length;
+      const stall = 1 - 0.7 * Math.min(1, prefillMs / span);
+      const mid = (a + b) / 2;
+      decoders.forEach(({ call, ms }) => {
+        const wobble = 0.93 + 0.07 * Math.sin(mid / 2100 + call.wobble) + (trng() - 0.5) * 0.14;
+        call.tokenFrac += share * stall * wobble * (ms / 1000);
+        const whole = Math.floor(call.tokenFrac);
+        call.tokenFrac -= whole;
+        call.tokens += whole;
+        tp.cur.tokens += whole;
+        tp.total += whole;
+      });
+    }
+    tp.cur.busyMs += busy;
+    tp.cur.prefillMs += prefillMs;
+  }
+
+  function completeBucket(tp, endAt) {
+    const round2 = (value) => Math.round(value * 100) / 100;
+    tp.tokens.shift();
+    tp.tokens.push(tp.cur.tokens);
+    tp.busy.shift();
+    tp.busy.push(round2(Math.min(1, tp.cur.busyMs / BUCKET_MS)));
+    tp.prefill.shift();
+    tp.prefill.push(round2(tp.cur.prefillMs / BUCKET_MS));
+    tp.cur = { tokens: 0, busyMs: 0, prefillMs: 0 };
+    tp.endAt = endAt;
+  }
+
+  /** Generate throughput for [from, to) from `calls`, splitting at bucket boundaries. */
+  function generate(queue, calls, from, to) {
+    const tp = queue.tp;
+    let a = from;
+    // A long gap (a hidden tab) only needs the window's worth of it.
+    if (to - a > (BUCKETS + 1) * BUCKET_MS) {
+      a = to - (BUCKETS + 1) * BUCKET_MS;
+      tp.endAt = Math.floor(a / BUCKET_MS) * BUCKET_MS;
+      tp.cur = { tokens: 0, busyMs: 0, prefillMs: 0 };
+    }
+    while (a < to) {
+      const boundary = (Math.floor(a / BUCKET_MS) + 1) * BUCKET_MS;
+      const b = Math.min(to, boundary);
+      step(queue, calls, a, b);
+      if (b === boundary) completeBucket(tp, boundary);
+      a = b;
+    }
+    tp.genAt = to;
+  }
 
   // Pre-populate so the very first frame already looks like a busy box: every
   // queue holds at least one call that started a while ago, and a limited queue
@@ -224,7 +339,36 @@ export function createSimulator(options = {}) {
     ages.reverse().forEach((seconds) => queue.waiters.push(makeWaiter(queue, start - seconds)));
   });
 
+  // Give the chart a past: a plausible two minutes of calls that came and went
+  // before `start`, joined to the calls already running at `start`, so the very
+  // first frame has a full window instead of an empty one that fills over two
+  // minutes.
+  queues.forEach((queue) => {
+    const windowStart = Math.floor(start / BUCKET_MS) * BUCKET_MS - BUCKETS * BUCKET_MS;
+    const calls = queue.active.slice();
+    const seats = queue.limit === Infinity ? 2 : queue.limit;
+    for (let seat = 0; seat < seats; seat += 1) {
+      let cursor = queue.active[seat] ? queue.active[seat].startedAt : start;
+      for (let guard = 0; cursor > windowStart && guard < 40; guard += 1) {
+        const idle = trng() < 0.25 ? trand(10000, 30000) : trand(300, 9000);
+        const finishAt = cursor - Math.round(idle);
+        const call = traits(tpick(KINDS));
+        // embeddings and image calls are quick; text generation is the long haul
+        const startedAt = finishAt - Math.round(call.produces ? trand(25000, 140000) : trand(4000, 20000));
+        calls.push({ ...call, startedAt, finishAt });
+        cursor = startedAt;
+      }
+    }
+    queue.tp.endAt = Math.floor(windowStart / BUCKET_MS) * BUCKET_MS;
+    queue.tp.genAt = windowStart;
+    generate(queue, calls, windowStart, start);
+  });
+
   function advance(queue, now) {
+    // throughput first: charge the interval to the calls that actually held the
+    // queue during it (before finished calls leave and new ones arrive)
+    generate(queue, queue.active, queue.tp.genAt, now);
+
     // busy history: one 0/1 slot per elapsed second, oldest first (daemon semantics)
     let steps = 0;
     while (queue.historyAt + 1000 <= now && steps < 60) {
@@ -246,6 +390,7 @@ export function createSimulator(options = {}) {
       const waiter = queue.waiters.shift();
       queue.active.push({
         ...waiter,
+        ...traits(waiter.kind),
         leaseId: uuid(rng),
         startedAt: now,
         waitedMs: Math.max(0, now - waiter.enqueuedAt),
@@ -284,6 +429,10 @@ export function createSimulator(options = {}) {
         startedAt: lease.startedAt,
         elapsedMs: Math.max(0, now - lease.startedAt),
         waitedMs: Math.max(0, lease.waitedMs),
+        phase: !lease.produces ? null : now < lease.startedAt + lease.prefillMs ? 'prefill' : 'decode',
+        tokens: lease.tokens,
+        prefillStartedAt: lease.produces ? lease.startedAt : null,
+        decodeStartedAt: lease.produces && now >= lease.startedAt + lease.prefillMs ? lease.startedAt + lease.prefillMs : null,
       }));
       const waiters = queue.waiters.map((waiter, index) => ({
         waiterId: waiter.waiterId,
@@ -308,6 +457,15 @@ export function createSimulator(options = {}) {
         active,
         waiters,
         history60: queue.history.slice(),
+        throughput: {
+          bucketMs: BUCKET_MS,
+          endAt: queue.tp.endAt,
+          tokens: queue.tp.tokens.slice(),
+          busy: queue.tp.busy.slice(),
+          prefill: queue.tp.prefill.slice(),
+          open: { tokens: queue.tp.cur.tokens, elapsedMs: Math.max(0, now - queue.tp.endAt) },
+          total: queue.tp.total,
+        },
       };
     });
     providers.sort((a, b) => a.id.localeCompare(b.id));

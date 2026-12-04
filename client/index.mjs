@@ -240,15 +240,25 @@ export class TanClient {
       }
       const id = randomUUID();
       msg.id = id;
-      this.pending.set(id, { resolve, reject });
       const timer = setTimeout(() => {
         if (this.pending.delete(id)) reject(new TanError('TIMEOUT', 'request timed out'));
       }, 30000);
       if (typeof timer.unref === 'function') timer.unref();
+      this.pending.set(id, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
       try {
         this.socket.write(JSON.stringify(msg) + '\n');
       } catch (error) {
         this.pending.delete(id);
+        clearTimeout(timer);
         reject(new TanError('WRITE_FAILED', String(error?.message ?? error)));
       }
     });
@@ -308,6 +318,23 @@ export class TanClient {
     // Optional reason (e.g. the proxy's "watchdog") rides the release so the
     // daemon audits it; omitted keeps the daemon's default "released".
     this.#send({ type: 'release', leaseId, ...(typeof reason === 'string' && reason !== '' ? { reason } : {}) }).catch(() => {});
+  }
+
+  /**
+   * Report generation progress for a held lease: `{ phase: 'prefill' }` when the
+   * request is out and nothing has come back, `{ tokens: n }` as n generated
+   * tokens arrive. Fire-and-forget telemetry for the dashboard's throughput graph:
+   * never throws, never blocks, and is silently dropped when the daemon is down
+   * or too old to know the message (fail-open).
+   */
+  progress(leaseId, { tokens, phase } = {}) {
+    if (leaseId === null || leaseId === undefined) return;
+    this.#send({
+      type: 'progress',
+      leaseId,
+      ...(Number.isInteger(tokens) && tokens > 0 ? { tokens } : {}),
+      ...(phase === 'prefill' || phase === 'decode' ? { phase } : {}),
+    }).catch(() => {});
   }
 
   cancel(waiterId) {

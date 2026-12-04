@@ -23,9 +23,11 @@
   var FALLBACK_POLL_MS = 2000;
   var GHOST_TTL_MS = 900;
   var TICK_MS = 500;          // local-clock refresh of the displayed durations
-  var SIM_TICK_MS = 1000;     // how often the simulator mints a new frame
+  var SIM_TICK_MS = 250;      // how often the simulator mints a new frame (fast enough that the chart edge never starves)
   var TONES = ['mc-tone-0', 'mc-tone-1', 'mc-tone-2', 'mc-tone-3'];
   var KPI_TONES = ['mc-tone-blue', 'mc-tone-violet', 'mc-tone-teal', 'mc-tone-amber'];
+  var TONE_COLORS = ['#3b82f6', '#8b5cf6', '#0d9488', '#d97706']; // the --mc-accent of each card tone
+  var PREFILL_COLOR = '#f97316';
 
   var reducedMotion = (function () {
     try { return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); }
@@ -66,42 +68,232 @@
     return typeof id === 'string' && id.length > 14 ? id.slice(-8) : (id || 'unknown');
   }
 
-  // --- graph -----------------------------------------------------------------
+  // --- throughput chart ------------------------------------------------------------
+  // One chart per queue card plus an "all queues" chart on top. dashboard/chart.js
+  // owns the data model and the drawing; this section owns the canvases and the
+  // animation loop. Every x position is a function of wall-clock time, so between
+  // two frames from the daemon the plot simply keeps gliding left.
 
-  var GRAPH_POINTS = 60;
-  var GRAPH_W = 600;
-  var GRAPH_H = 44;
-  var GRAPH_PAD = 3;
+  var chartViews = [];        // every live chart, drawn together by one loop
+  var heroView = null;
+  var paletteCache = null;
+  var clockSkew = 0;          // browser clock minus daemon clock (ms), smoothed
+  var clockSkewKnown = false;
+  var paintTimer = null;
+  var lastPaint = 0;
+  var lastPaintIdle = false;
 
-  function graphPoints(values) {
-    var step = GRAPH_W / (GRAPH_POINTS - 1);
-    var baseline = GRAPH_H - GRAPH_PAD;
-    var span = GRAPH_H - 2 * GRAPH_PAD;
-    var max = 1;
-    var i;
-    for (i = 0; i < values.length; i += 1) if (values[i] > max) max = values[i];
-    var pairs = [];
-    for (i = 0; i < values.length; i += 1) {
-      var value = values[i] > 0 ? values[i] : 0;
-      pairs.push({ x: GRAPH_W - (values.length - 1 - i) * step, y: baseline - (value / max) * span });
-    }
-    if (pairs.length === 1) pairs.unshift({ x: GRAPH_W - step, y: pairs[0].y });
-    if (pairs.length === 0) pairs = [{ x: 0, y: baseline }, { x: GRAPH_W, y: baseline }];
-    return pairs.map(function (p) { return p.x.toFixed(1) + ',' + p.y.toFixed(1); }).join(' ');
+  function chartLib() { return window.TAN_CHART || null; }
+
+  function palette() {
+    if (paletteCache) return paletteCache;
+    var cs = window.getComputedStyle(document.documentElement);
+    function v(name, fallback) { var x = cs.getPropertyValue(name).trim(); return x || fallback; }
+    paletteCache = {
+      text: v('--dsw-alias-label-tertiary', '#888888'),
+      grid: v('--dsw-alias-border-l2', '#e2e6ea'),
+      bg: v('--dsw-alias-bg-layer-1', '#ffffff'),
+      busy: v('--dsw-alias-label-secondary', '#555555'),
+      prefill: PREFILL_COLOR,
+    };
+    return paletteCache;
   }
 
-  function graphHtml(values) {
-    return '<div class="mc-graph">' +
-      '<svg class="mc-graph-plot" viewBox="0 0 ' + GRAPH_W + ' ' + GRAPH_H + '" preserveAspectRatio="none" aria-hidden="true">' +
-      '<polyline points="' + esc(graphPoints(values)) + '" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></polyline>' +
-      '</svg>' +
-      '<div class="mc-graph-axis">' +
-      '<span class="mc-graph-tick is-start" style="left:0">-60s</span>' +
-      '<span class="mc-graph-tick is-middle" style="left:25%;transform:translateX(-50%)">-45s</span>' +
-      '<span class="mc-graph-tick is-middle" style="left:50%;transform:translateX(-50%)">-30s</span>' +
-      '<span class="mc-graph-tick is-middle" style="left:75%;transform:translateX(-50%)">-15s</span>' +
-      '<span class="mc-graph-tick is-end" style="right:0">now</span>' +
-      '</div></div>';
+  try {
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () { paletteCache = null; });
+  } catch (e) { /* older browsers: the palette just stays as first read */ }
+
+  // The daemon stamps each frame with its own clock; the chart wants "now" on that
+  // same clock so its buckets (which are wall-clock aligned) land where they belong
+  // even when this browser's clock is off by seconds.
+  function noteFrameClock(frame, at) {
+    if (typeof frame.asOf !== 'number') return;
+    var skew = at - frame.asOf;
+    if (!clockSkewKnown || Math.abs(skew - clockSkew) > 1500) clockSkew = skew;
+    else clockSkew += (skew - clockSkew) * 0.1;
+    clockSkewKnown = true;
+  }
+
+  function daemonNow() { return Date.now() - clockSkew; }
+
+  function legendHtml(names) {
+    var lines = names && names.length
+      ? names.map(function (n) { return '<span class="mc-tp-key"><i class="line" style="background:' + esc(n.color) + '"></i>' + esc(n.name) + '</span>'; }).join('')
+      : '<span class="mc-tp-key"><i class="line"></i>tok/s</span>';
+    return lines +
+      '<span class="mc-tp-key"><i class="hatch"></i>prefill</span>' +
+      '<span class="mc-tp-key"><i class="dash"></i>call / no call</span>';
+  }
+
+  function createChartView(host, title) {
+    host.innerHTML =
+      '<div class="mc-tp">' +
+        '<div class="mc-tp-head">' +
+          (title ? '<div class="mc-tp-title">' + esc(title) + '</div>' : '') +
+          '<div class="mc-tp-now"><strong data-tp="now">0</strong><span>tok/s</span></div>' +
+          '<div class="mc-tp-peak">peak <b data-tp="peak">0</b></div>' +
+          '<div class="mc-tp-badges">' +
+            '<span class="mc-tp-badge is-prefill" data-tp="prefill" hidden></span>' +
+            '<span class="mc-tp-badge is-decode" data-tp="decode" hidden></span>' +
+          '</div>' +
+        '</div>' +
+        '<div class="mc-tp-plot"><canvas role="img" aria-label="Throughput, last two minutes"></canvas></div>' +
+        '<div class="mc-tp-legend" data-tp="legend">' + legendHtml(null) + '</div>' +
+      '</div>';
+    var canvas = host.querySelector('canvas');
+    var view = {
+      host: host,
+      canvas: canvas,
+      ctx: canvas.getContext('2d'),
+      entries: [],
+      yMax: 10,
+      hoverX: null,
+      w: 0, h: 0, dpr: 1,
+      legendKey: '',
+      shown: {},
+      lastLabelAt: 0,
+    };
+    canvas.addEventListener('pointermove', function (event) {
+      var rect = canvas.getBoundingClientRect();
+      view.hoverX = event.clientX - rect.left;
+    });
+    canvas.addEventListener('pointerleave', function () { view.hoverX = null; });
+    chartViews.push(view);
+    return view;
+  }
+
+  function destroyChartView(view) {
+    var i = chartViews.indexOf(view);
+    if (i !== -1) chartViews.splice(i, 1);
+  }
+
+  // What a queue looks like right now, for the chart's live edge and badges.
+  function queueState(queue) {
+    var prefilling = 0;
+    var decoding = 0;
+    queue.active.forEach(function (lease) {
+      if (lease.phase === 'prefill') prefilling += 1;
+      else if (lease.phase === 'decode') decoding += 1;
+    });
+    return { busy: queue.active.length > 0, prefilling: prefilling, decoding: decoding };
+  }
+
+  function setText(view, key, text) {
+    if (view.shown[key] === text) return;
+    view.shown[key] = text;
+    var el = view.host.querySelector('[data-tp="' + key + '"]');
+    if (el) el.textContent = text;
+  }
+
+  function setBadge(view, key, count, label) {
+    var el = view.host.querySelector('[data-tp="' + key + '"]');
+    if (!el) return;
+    var text = count > 0 ? label + ' ×' + count : '';
+    if (view.shown['b:' + key] === text) return;
+    view.shown['b:' + key] = text;
+    el.textContent = text;
+    el.hidden = count <= 0;
+  }
+
+  function fmtRate(v) {
+    if (!isFinite(v) || v <= 0) return '0';
+    return v < 10 ? v.toFixed(1) : String(Math.round(v));
+  }
+
+  // Draw one chart. Returns true when it has nothing moving (so the loop can slow down).
+  function drawView(view, now, dtMs) {
+    var lib = chartLib();
+    if (!lib || view.entries.length === 0) return true;
+    var w = view.canvas.clientWidth;
+    var h = view.canvas.clientHeight;
+    if (!w || !h) return true;
+    var dpr = window.devicePixelRatio || 1;
+    if (w !== view.w || h !== view.h || dpr !== view.dpr) {
+      view.w = w; view.h = h; view.dpr = dpr;
+      view.canvas.width = Math.round(w * dpr);
+      view.canvas.height = Math.round(h * dpr);
+    }
+    var model = lib.makeModel(view.entries, {
+      now: now,
+      frameAge: Date.now() - receivedAt,
+      // Polling fallback delivers a frame every FALLBACK_POLL_MS; do not read the gap between polls as silence.
+      holdMs: pollTimer !== null ? FALLBACK_POLL_MS * 1.5 : lib.HOLD_MS,
+    });
+    if (!model) return true;
+    // The axis ceiling eases: it jumps up fast so nothing is clipped, and relaxes
+    // slowly so one spike does not leave the line squashed forever, nor does a
+    // quiet moment make it twitch.
+    var target = lib.niceCeil(Math.max(10, model.stats.peak * 1.15));
+    var tau = target > view.yMax ? 120 : 1800;
+    view.yMax += (target - view.yMax) * (1 - Math.exp(-Math.max(1, dtMs) / tau));
+    if (Math.abs(view.yMax - target) < 0.01) view.yMax = target;
+    view.ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+    lib.drawChart(view.ctx, w, h, model, {
+      now: now,
+      clockOffset: clockSkew,
+      yMax: view.yMax,
+      palette: palette(),
+      hoverX: view.hoverX,
+    });
+    setText(view, 'now', fmtRate(model.stats.now));
+    setText(view, 'peak', fmtRate(model.stats.peak));
+    var t = Date.now();
+    if (t - view.lastLabelAt > 1000) {
+      view.lastLabelAt = t;
+      view.canvas.setAttribute('aria-label', 'Throughput, last two minutes: ' + fmtRate(model.stats.now) + ' tokens per second now, peak ' + fmtRate(model.stats.peak));
+    }
+    return model.stats.idle && view.hoverX === null;
+  }
+
+  function paintCharts(ts) {
+    paintTimer = null;
+    if (document.hidden || chartViews.length === 0) return;
+    // Full speed while anything is moving; a lazy 4 Hz when the box is quiet so a
+    // wall-mounted dashboard is not burning a core to draw a flat line. Reduced
+    // motion trades the glide for a once-a-second redraw.
+    var gap = reducedMotion ? 1000 : lastPaintIdle ? 250 : 33;
+    if (ts - lastPaint >= gap) {
+      var dt = lastPaint ? ts - lastPaint : 16;
+      lastPaint = ts;
+      var now = daemonNow();
+      var idle = true;
+      chartViews.forEach(function (view) { if (!drawView(view, now, dt)) idle = false; });
+      lastPaintIdle = idle;
+    }
+    paintTimer = window.requestAnimationFrame(paintCharts);
+  }
+
+  function ensureChartLoop() {
+    if (paintTimer === null && !document.hidden) paintTimer = window.requestAnimationFrame(paintCharts);
+  }
+
+  function stopChartLoop() {
+    if (paintTimer !== null) { window.cancelAnimationFrame(paintTimer); paintTimer = null; }
+  }
+
+  function updateHero(frame) {
+    var host = document.getElementById('mc-hero');
+    if (!host) return;
+    var withData = frame.queues.map(function (queue, index) {
+      return { queue: queue, color: TONE_COLORS[index % TONE_COLORS.length] };
+    }).filter(function (item) { return item.queue.throughput; });
+    // one queue's chart already IS the total; the combined chart earns its place at two or more
+    host.hidden = withData.length < 2;
+    if (withData.length < 2) return;
+    if (!heroView) heroView = createChartView(document.getElementById('mc-hero-chart'), 'All queues');
+    heroView.entries = withData.map(function (item) {
+      return { tp: item.queue.throughput, color: item.color, state: queueState(item.queue) };
+    });
+    var prefilling = 0;
+    var decoding = 0;
+    withData.forEach(function (item) { var st = queueState(item.queue); prefilling += st.prefilling; decoding += st.decoding; });
+    setBadge(heroView, 'prefill', prefilling, 'prefilling');
+    setBadge(heroView, 'decode', decoding, 'decoding');
+    var key = withData.map(function (item) { return item.queue.id + item.color; }).join('|');
+    if (key !== heroView.legendKey) {
+      heroView.legendKey = key;
+      heroView.host.querySelector('[data-tp="legend"]').innerHTML = legendHtml(withData.map(function (item) { return { name: item.queue.id, color: item.color }; }));
+    }
   }
 
   // --- card rendering ----------------------------------------------------------
@@ -110,13 +302,28 @@
     return entry.sessionTitle || entry.identity || 'unknown';
   }
 
+  // Generation phase, when the proxy has reported one: PREFILL (the prompt is being
+  // chewed, nothing back yet) pulses hatched; DECODE shows tokens so far and the
+  // call's own average rate since its first token.
+  function phaseTag(entry) {
+    if (entry.phase === 'prefill') return '<span class="mc-tag phase-prefill" title="prefill: the prompt is being processed; no token has come back yet">prefill</span>';
+    if (entry.phase === 'decode') {
+      var secs = typeof entry.decodeStartedAt === 'number' ? (frameAsOf - entry.decodeStartedAt) / 1000 : 0;
+      var rate = secs > 1 ? Math.round((entry.tokens || 0) / secs) : null;
+      return '<span class="mc-tag phase-decode" title="generated tokens so far, and this call\'s average rate since its first token">' +
+        (entry.tokens || 0) + ' tok' + (rate !== null ? ' · ' + rate + '/s' : '') + '</span>';
+    }
+    return '';
+  }
+
   function cardHtml(entry, state, position) {
     var active = state === 'active';
     var tags =
       '<span class="mc-tag">' + esc(entry.identity || 'unknown') + '</span>' +
       '<span class="mc-tag model">' + esc(entry.model || '?') + '</span>' +
       '<span class="mc-tag">' + esc(entry.kind || 'call') + '</span>' +
-      (entry.modality ? '<span class="mc-tag">' + esc(entry.modality) + '</span>' : '');
+      (entry.modality ? '<span class="mc-tag">' + esc(entry.modality) + '</span>' : '') +
+      phaseTag(entry);
     var actions = '';
     if (active) {
       actions += '<button class="mc-btn danger" data-action="force" data-id="' + esc(entry.leaseId) + '" type="button">Force release</button>';
@@ -188,7 +395,7 @@
         '</div>' +
         '<div class="mc-util"><strong></strong><span></span><small>active + queued</small></div>' +
       '</div>' +
-      '<div class="mc-graph-slot"></div>' +
+      '<div class="mc-tp-slot"></div>' +
       '<div class="mc-capbar"><span></span></div>' +
       '<div class="mc-section mc-active-section">' +
         '<div class="mc-section-head">Active <span class="mc-count">0</span></div>' +
@@ -202,6 +409,8 @@
     grid.appendChild(el);
     var card = {
       el: el,
+      view: createChartView(el.querySelector('.mc-tp-slot')),
+      color: TONE_COLORS[index % TONE_COLORS.length],
       activeEl: el.querySelector('.mc-active-list'),
       queueEl: el.querySelector('.mc-queue-list'),
       tops: {},
@@ -283,7 +492,11 @@
     card.el.classList.toggle('is-waiting', queue.waiters.length > 0);
     card.el.querySelector('.mc-capbar').classList.toggle('is-waiting', queue.waiters.length > 0);
     card.el.querySelector('.mc-capbar > span').style.width = pct + '%';
-    card.el.querySelector('.mc-graph-slot').innerHTML = graphHtml(queue.history60 || []);
+    var state = queueState(queue);
+    card.view.entries = queue.throughput ? [{ tp: queue.throughput, color: card.color, state: state }] : [];
+    card.el.querySelector('.mc-tp-slot').hidden = !queue.throughput;
+    setBadge(card.view, 'prefill', state.prefilling, 'prefilling');
+    setBadge(card.view, 'decode', state.decoding, 'decoding');
     card.el.querySelector('.mc-active-section .mc-count').textContent = queue.active.length;
     card.el.querySelector('.mc-queue-section .mc-count').textContent = queue.waiters.length;
 
@@ -316,6 +529,7 @@
 
   var lastFrame = null;
   var receivedAt = 0; // Date.now() at the instant lastFrame was rendered
+  var frameAsOf = 0;  // the daemon's clock at the instant lastFrame was produced
 
   function renderKpis(frame) {
     var kpis = [
@@ -345,6 +559,8 @@
   function render(frame, meta) {
     lastFrame = frame;
     receivedAt = Date.now();
+    frameAsOf = typeof frame.asOf === 'number' ? frame.asOf : receivedAt;
+    noteFrameClock(frame, receivedAt);
     renderKpis(frame);
     renderIdentities(frame);
     var seen = new Set();
@@ -352,9 +568,11 @@
       seen.add(queue.id);
       renderQueue(queue, index);
     });
+    updateHero(frame);
     // drop cards for queues that no longer exist
     queueCards.forEach(function (card, id) {
       if (!seen.has(id)) {
+        destroyChartView(card.view);
         card.el.remove();
         queueCards.delete(id);
       }
@@ -362,6 +580,7 @@
     var sub = document.getElementById('mc-sub');
     sub.textContent = 'model-call queue · one FIFO per GPU · ' + frame.queues.length + ' queue' + (frame.queues.length === 1 ? '' : 's') + ' · v' + (frame.version || '?') + ((meta && meta.simulated) ? ' · simulated' : '');
     ensureTick();
+    ensureChartLoop();
   }
 
   // --- local clock tick ---------------------------------------------------------------
@@ -610,6 +829,7 @@
     document.addEventListener('visibilitychange', function onVis() {
       if (document.hidden) {
         stopTick();
+        stopChartLoop();
         generation += 1;
         controllers.forEach(function (c) { try { c.abort(); } catch (e) { /* closed */ } });
         controllers.clear();
@@ -618,6 +838,8 @@
       } else {
         tickTimes();
         ensureTick();
+        lastPaint = 0;
+        ensureChartLoop();
         if (simMode !== 'manual' && pollTimer === null && controllers.size === 0) start();
       }
     });

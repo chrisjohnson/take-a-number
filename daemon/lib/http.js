@@ -25,7 +25,8 @@ const MIME = {
 };
 
 export function httpHandler({ queues, audit, feed, version, uptimeMs, persistConfig, dashboard, authToken = '', metrics = null }) {
-  function readBody(head, maxBytes = 64 * 1024) {
+  function readBody(rawHead, maxBytes = 64 * 1024) {
+    const head = Buffer.isBuffer(rawHead) ? rawHead.toString('utf8') : rawHead;
     const headerEnd = head.indexOf('\r\n\r\n');
     if (headerEnd === -1) return Promise.reject(new Error('incomplete request head'));
     const headerText = head.slice(0, headerEnd);
@@ -50,6 +51,13 @@ export function httpHandler({ queues, audit, feed, version, uptimeMs, persistCon
         };
         socket.on('data', onData);
       });
+  }
+
+  // readBody settles to the body at once when it arrived with the request head,
+  // and otherwise hands back a reader that waits for the rest on the socket.
+  async function readBodyFrom(head, socket) {
+    const body = await readBody(head);
+    return typeof body === 'function' ? body(socket) : body;
   }
 
   function httpRespond(socket, status, contentType, body, extraHeaders = []) {
@@ -111,19 +119,19 @@ export function httpHandler({ queues, audit, feed, version, uptimeMs, persistCon
         return; // keep the socket open
       }
       if (method === 'POST' && path === '/api/cancel') {
-        const body = await (await readBody(initialData))(socket);
+        const body = await readBodyFrom(initialData, socket);
         const { waiterId } = body === '' ? {} : JSON.parse(body);
         if (typeof waiterId !== 'string') return httpRespond(socket, '400 Bad Request', 'application/json', JSON.stringify({ error: 'waiterId required' }));
         return httpRespond(socket, '200 OK', 'application/json', JSON.stringify({ cancelled: queues.cancel(waiterId) }));
       }
       if (method === 'POST' && path === '/api/force-release') {
-        const body = await (await readBody(initialData))(socket);
+        const body = await readBodyFrom(initialData, socket);
         const { leaseId } = body === '' ? {} : JSON.parse(body);
         if (typeof leaseId !== 'string') return httpRespond(socket, '400 Bad Request', 'application/json', JSON.stringify({ error: 'leaseId required' }));
         return httpRespond(socket, '200 OK', 'application/json', JSON.stringify({ released: queues.forceRelease(leaseId) }));
       }
       if (method === 'POST' && path === '/api/set-limits') {
-        const body = await (await readBody(initialData))(socket);
+        const body = await readBodyFrom(initialData, socket);
         const payload = JSON.parse(body === '' ? '{}' : body);
         if (!Array.isArray(payload.queues)) {
           return httpRespond(socket, '400 Bad Request', 'application/json', JSON.stringify({ error: 'queues array required' }));

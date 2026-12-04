@@ -257,3 +257,31 @@ test('a UDS we may not connect to (EACCES) falls back to TCP', async () => {
     rmSync(deniedSock, { force: true });
   }
 });
+
+test('a settled request clears its 30 s timeout (progress reports must not pile up timers)', async () => {
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  const armed = new Set();
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    const timer = realSet(fn, ms, ...rest);
+    if (ms === 30000) armed.add(timer);
+    return timer;
+  };
+  globalThis.clearTimeout = (timer) => {
+    armed.delete(timer);
+    return realClear(timer);
+  };
+  try {
+    await withClients(['t'], async ({ t }) => {
+      const lease = await t.acquire({ model: 'small-dense' });
+      for (let i = 0; i < 10; i += 1) await t.progress(lease.leaseId, { tokens: 1 });
+      await t.status?.();
+      t.release(lease.leaseId);
+      await new Promise((r) => realSet(r, 50));
+      assert.equal(armed.size, 0, `${armed.size} request timers still armed`);
+    });
+  } finally {
+    globalThis.setTimeout = realSet;
+    globalThis.clearTimeout = realClear;
+  }
+});
