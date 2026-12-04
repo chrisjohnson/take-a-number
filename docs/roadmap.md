@@ -87,6 +87,12 @@ frontend, zero protocol risk. Now that Grafana owns *history*, the in-daemon
 view's job sharpens to a **live operational glance** — polish is about quick
 usability, not long-term charts.
 
+*Shipped from this item so far:* the realtime tok/s throughput graph with prefill
+bands and the call/no-call line (README → Throughput graph). Natural follow-ups:
+a `tan_generated_tokens_total{queue}` counter so Grafana can keep the long history
+of the same signal; per-identity throughput; exact token counts from the final
+`usage` chunk to calibrate the chunk-per-token approximation.
+
 ## 3. Model→queue auto-discovery — pending
 
 Today the model→queue map is static config (`/etc/take-a-number/config.json`),

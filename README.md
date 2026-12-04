@@ -48,7 +48,7 @@ serialization point out of the harnesses and into one small daemon that owns the
 - **`bin/tan`** — CLI: `status`, `acquire`, `tail`, `force-release`, `version`.
 - **`dashboard/`** — static, zero-dependency dashboard served by the daemon at `GET /`.
   Visual language ported from dsh-model-capacity's Activity UI (KPI cards, per-queue
-  capacity bars, 60 s busy graphs, breathing live cards, enter/poof/FLIP animations,
+  capacity bars, a realtime tok/s throughput graph (see [Throughput graph](#throughput-graph)), breathing live cards, enter/poof/FLIP animations,
   reduced-motion support, light + dark). Every timer on the page is advanced by the
   browser's own clock between frames, so the numbers move in realtime without needing a
   realtime connection. `dashboard/sim.js` mints daemon-shaped frames locally — on demand
@@ -71,7 +71,8 @@ cancelled, immediately. No TTL timers: a crashed process cannot hold a slot.
 | `checkout`     | `{ leaseId, queue }` / `{ leaseId: null }` — admit a request by (model, instance[, token]) |
 | `cancel`       | `{ cancelled }` (one waiter)                                            |
 | `force-release`| `{ released }` (ops)                                                    |
-| `status`       | full snapshot: queues, active leases, waiters, identities, history60    |
+| `status`       | full snapshot: queues, active leases, waiters, identities, history60, throughput |
+| `progress`     | `{ applied }` — generation telemetry for a held lease: `{ leaseId, phase?: 'prefill', tokens?: n }`. Sent by the proxy as a response streams; not audited; harmless (`applied: false`) for an unknown/released lease |
 | `events`       | connection becomes an NDJSON status stream (150 ms coalesced, keep-alive) |
 | `set-limits`   | reconfigure queues live (+ persist to config file)                      |
 
@@ -193,6 +194,39 @@ fires second is a no-op.
 On local-ai-machine the proxy fronts the `models.*` Caddy hostname, so queueing is mandatory
 for that traffic; loopback harnesses (dsh, opencode, the CLI) point at it directly.
 
+### Throughput graph
+
+The dashboard's headline chart is **tokens/sec over the last two minutes**, per queue and
+stacked across all queues, drawn on a canvas that glides left in realtime. It answers "are
+we humming along, or are sessions taxing the GPU?": the filled line is throughput (a bold
+1.5 s-smoothed line over the faint raw 500 ms buckets), hatched orange bands with a solid
+strip along the floor mark **prefill** (a call's prompt being processed, no token back yet),
+and the dashed step line is **call / no call**. Hover for the numbers under the cursor. The
+active-call cards show a pulsing `prefill` chip, then `N tok · R/s` once decoding starts.
+Idle time is not averaged into anything: the line simply sits at zero.
+
+Where the numbers come from: only the proxy sees the response stream, so for **streaming**
+requests (`"stream": true`) it watches the SSE bytes as they pass (still unmodified) and
+reports to the daemon with `progress` messages (`prefill` when the request goes out, then
+batched token counts, ≤ 4 messages/s per request). A **token is one SSE chunk that carries
+generated text** (content, reasoning or tool-call deltas) — servers emit one chunk per token,
+so this is an approximation by design; a server that batches several tokens per chunk reads
+low. Consequences worth knowing:
+
+- Non-streaming requests, and calls that do not go through the proxy, report nothing (their
+  lease simply has no phase), and unmapped models have no queue to chart.
+- Telemetry is fire-and-forget: it can never block or fail a call, and an older daemon that
+  does not know `progress` just ignores it.
+- The daemon keeps a ring of 500 ms wall-clock-aligned buckets per queue
+  (`daemon/lib/throughput.js`, 2 min, no timers — it advances lazily like the rest of the
+  state machine), exposed as `queue.throughput` in `status`/the event stream:
+  `{ bucketMs, endAt, tokens[], busy[], prefill[], open, total }`. `busy` is the exact fraction
+  of each bucket with a call running; `prefill` the average number of calls prefilling.
+  `history60` (the old 1 s busy bits) is still sent for existing consumers.
+- The dashboard tracks the daemon's clock from each frame's `asOf`, so a browser clock that
+  is off by seconds does not misplace the graph. Offline, **Simulate** (or the automatic
+  fallback) feeds it the same shape, prefill dips and all.
+
 ### Proxy latency
 
 The proxy adds one local daemon round-trip per request (admission) plus the HTTP hop.
@@ -298,14 +332,17 @@ carries a per-instance `x-tan-client` token so its calls take the compliant path
 | -------------------- | ----------------------------------------------------------- |
 | `daemon/lib/queues.js` | pure queue/lease/identity state machine (no I/O)           |
 | `daemon/lib/protocol.js` | connection protocol, long-polls, event feed               |
+| `daemon/lib/throughput.js` | per-queue tok/s · busy · prefill ring (500 ms buckets)  |
 | `daemon/lib/http.js`   | HTTP surface: dashboard + JSON API, optional token auth   |
 | `daemon/lib/audit.js`  | append-only JSONL audit, 14-day retention                   |
 | `daemon/main.js`       | entrypoint: UDS + TCP (protocol/HTTP routing), lifecycle  |
 | `client/index.mjs`     | TanClient, withLease, checkout (zero deps)                  |
 | `proxy/main.js`        | admission proxy HTTP entrypoint                             |
 | `proxy/lib/admit.js`   | pure per-request admission decision (unit-testable)         |
+| `proxy/lib/sse-tokens.js` | incremental SSE token counter (pure)                      |
+| `proxy/lib/progress.js` | throttled `progress` reporter for one request              |
 | `bin/tan`              | CLI                                                         |
-| `dashboard/`           | index.html, style.css, app.js, sim.js (zero deps)           |
+| `dashboard/`           | index.html, style.css, app.js, sim.js, chart.js (zero deps) |
 | `test/`                | node:test suites                                            |
 | `tickets/`             | the 3-ticket work plan                                      |
 | `PLAN.md`              | architecture reference                                      |

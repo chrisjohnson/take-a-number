@@ -270,6 +270,18 @@ export function handleConnection(socket, deps, initialData) {
           const released = queues.release(leaseId, typeof reason === 'string' && reason !== '' ? reason : 'released');
           return respond(id, true, { released });
         }
+        case 'progress': {
+          // Generation telemetry for a held lease (sent by the admission proxy as
+          // the response streams). Not audited: it is high-rate and the final
+          // token count rides the lease's `released` event.
+          const { leaseId, tokens, phase } = msg;
+          if (typeof leaseId !== 'string') return fail(id, 'BAD_REQUEST', 'progress needs a leaseId');
+          if (tokens !== undefined && !(Number.isInteger(tokens) && tokens >= 0)) return fail(id, 'BAD_REQUEST', 'tokens must be a non-negative integer');
+          if (phase !== undefined && phase !== 'prefill' && phase !== 'decode') return fail(id, 'BAD_REQUEST', 'phase must be "prefill" or "decode"');
+          const applied = queues.progress(leaseId, { tokens, phase });
+          if (applied) feed.notify();
+          return respond(id, true, { applied });
+        }
         case 'cancel': {
           const { waiterId } = msg;
           if (typeof waiterId !== 'string') return fail(id, 'BAD_REQUEST', 'cancel needs a waiterId');

@@ -10,10 +10,15 @@
 // when a connection closes), so a crashed process frees its leases immediately.
 
 import { randomUUID } from 'node:crypto';
+import { ThroughputRing } from './throughput.js';
 
 const nowMs = () => Date.now();
 
 const DESC_MAX = 160;
+
+// A single progress report may not claim more tokens than this (a misbehaving
+// client must not be able to paint the graph off the chart).
+const MAX_PROGRESS_TOKENS = 100_000;
 
 // A granted slot that is not claimed (checked out) within this window is freed
 // back to the queue. Covers both capability classes: a static client that never
@@ -79,6 +84,8 @@ export class Queues {
         history: new Array(60).fill(0),
         historyIndex: 0,
         lastHistoryAt: null,
+        // fine-grained throughput history (tokens, call/no-call, prefill)
+        throughput: new ThroughputRing(),
       };
       bucket.limit = limit;
       next.set(entry.id, bucket);
@@ -177,10 +184,26 @@ export class Queues {
     bucket.lastHistoryAt = at - (at - bucket.lastHistoryAt) % 1000;
   }
 
+  // State the throughput ring attributes elapsed time to: is a call running, and
+  // how many of the running calls are still prefilling.
+  #throughputState(bucket) {
+    let prefilling = 0;
+    for (const lease of bucket.active.values()) if (lease.phase === 'prefill') prefilling += 1;
+    return { busy: bucket.active.size > 0, prefilling };
+  }
+
+  // Bring the ring up to now under the CURRENT state. Call before any change to
+  // the active set or a lease's phase, so the elapsed interval is charged to the
+  // state that actually held over it.
+  #noteThroughput(bucket) {
+    bucket.throughput.advance(this.now(), this.#throughputState(bucket));
+  }
+
   #lease(queueId, fields) {
     const id = randomUUID();
     const bucket = this.#bucket(queueId);
     this.#noteBusy(bucket);
+    this.#noteThroughput(bucket);
     // Spread fields FIRST: on the drain path fields is the promoted waiter, and a
     // later spread would clobber `id` with the waiter's own id, desynchronizing the
     // lease from its map key (release-by-id would then silently no-op).
@@ -392,6 +415,7 @@ export class Queues {
     }
     if (lease.queue !== null) {
       const bucket = this.#bucket(lease.queue);
+      this.#noteThroughput(bucket); // charge the elapsed time while this lease still counts
       bucket.active.delete(leaseId);
       this.onEvent('released', {
         leaseId,
@@ -405,12 +429,48 @@ export class Queues {
         runMs: Math.max(0, this.now() - lease.startedAt),
         waitedMs: Math.max(0, Number(lease.waitedMs ?? 0)),
         reason,
+        ...(lease.tokens > 0 ? { tokens: lease.tokens } : {}),
         active: bucket.active.size,
         limit: bucket.limit === Infinity ? null : bucket.limit,
       });
       this.drain(lease.queue);
     } else {
       this.onEvent('released', { ...this.#leaseFields(lease), queue: null, unlimited: true, runMs: Math.max(0, this.now() - lease.startedAt), reason, active: 0, limit: null });
+    }
+    return true;
+  }
+
+  /**
+   * Generation progress for a held lease, reported by whatever sees the response
+   * stream (the admission proxy). Verbatim-metadata invariant does not apply: this
+   * is measurement, not caller metadata.
+   *
+   *   phase 'prefill'  the request is out and no token has come back yet
+   *   tokens > 0       that many generated tokens just arrived (implies 'decode')
+   *
+   * Returns false (and changes nothing) for an unknown/released lease or one that
+   * is not on a queue (unmapped models have no GPU to chart). Fail-soft: progress
+   * is telemetry, never a reason to reject or disturb a call.
+   */
+  progress(leaseId, { tokens = 0, phase } = {}) {
+    const lease = this.leases.get(leaseId);
+    if (lease === undefined || lease.released || lease.queue === null) return false;
+    const bucket = this.buckets.get(lease.queue);
+    if (bucket === undefined) return false;
+    const count = Number.isFinite(tokens) && tokens > 0 ? Math.min(Math.floor(tokens), MAX_PROGRESS_TOKENS) : 0;
+    this.#noteThroughput(bucket);
+    const at = this.now();
+    if (phase === 'prefill' && lease.phase === undefined) {
+      lease.phase = 'prefill';
+      lease.prefillStartedAt = at;
+    }
+    if (count > 0) {
+      if (lease.phase !== 'decode') {
+        lease.phase = 'decode';
+        lease.decodeStartedAt = at;
+      }
+      lease.tokens = (lease.tokens ?? 0) + count;
+      bucket.throughput.addTokens(at, count);
     }
     return true;
   }
@@ -571,6 +631,10 @@ export class Queues {
         startedAt: lease.startedAt,
         elapsedMs: Math.max(0, now - lease.startedAt),
         waitedMs: Math.max(0, Number(lease.waitedMs ?? 0)),
+        phase: lease.phase ?? null,
+        tokens: lease.tokens ?? 0,
+        prefillStartedAt: lease.prefillStartedAt ?? null,
+        decodeStartedAt: lease.decodeStartedAt ?? null,
       }));
       const waiters = bucket.waiters.map((waiter, index) => ({
         waiterId: waiter.id,
@@ -595,6 +659,7 @@ export class Queues {
         active,
         waiters,
         history60: this.history(bucket.id),
+        throughput: bucket.throughput.snapshot(now, this.#throughputState(bucket)),
       });
     }
     providers.sort((a, b) => a.id.localeCompare(b.id));

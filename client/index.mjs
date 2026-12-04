@@ -310,6 +310,23 @@ export class TanClient {
     this.#send({ type: 'release', leaseId, ...(typeof reason === 'string' && reason !== '' ? { reason } : {}) }).catch(() => {});
   }
 
+  /**
+   * Report generation progress for a held lease: `{ phase: 'prefill' }` when the
+   * request is out and nothing has come back, `{ tokens: n }` as n generated
+   * tokens arrive. Fire-and-forget telemetry for the dashboard's throughput graph:
+   * never throws, never blocks, and is silently dropped when the daemon is down
+   * or too old to know the message (fail-open).
+   */
+  progress(leaseId, { tokens, phase } = {}) {
+    if (leaseId === null || leaseId === undefined) return;
+    this.#send({
+      type: 'progress',
+      leaseId,
+      ...(Number.isInteger(tokens) && tokens > 0 ? { tokens } : {}),
+      ...(phase === 'prefill' || phase === 'decode' ? { phase } : {}),
+    }).catch(() => {});
+  }
+
   cancel(waiterId) {
     this.waiterQueue.delete(waiterId);
     return this.#send({ type: 'cancel', waiterId }).catch(() => ({ cancelled: false }));

@@ -13,6 +13,8 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { TanClient } from '../client/index.mjs';
 import { createAdmitter } from './lib/admit.js';
+import { createTokenCounter } from './lib/sse-tokens.js';
+import { createProgressReporter } from './lib/progress.js';
 
 const BODY_CAP = 64 * 1024 * 1024;
 // A held lease whose response produces no bytes for this long is a hung
@@ -91,14 +93,19 @@ function readBody(req) {
 }
 
 // The OpenAI-compatible `model` field selects the queue. Unparseable or absent
-// means "unmapped" (forwarded without queueing a specific GPU).
-function extractModel(body) {
-  if (body === null || body.length === 0) return null;
+// means "unmapped" (forwarded without queueing a specific GPU). `stream: true`
+// marks a request whose response will be an SSE token stream — the only kind
+// whose tokens (and prefill) the proxy can watch happen in real time.
+function extractRequest(body) {
+  if (body === null || body.length === 0) return { model: null, stream: false };
   try {
     const obj = JSON.parse(body.toString('utf8'));
-    return obj && typeof obj.model === 'string' && obj.model !== '' ? obj.model : null;
+    return {
+      model: obj && typeof obj.model === 'string' && obj.model !== '' ? obj.model : null,
+      stream: obj?.stream === true,
+    };
   } catch {
-    return null;
+    return { model: null, stream: false };
   }
 }
 
@@ -107,11 +114,15 @@ function extractModel(body) {
 // finishes, the client goes away, the upstream errors, or the watchdog fires.
 // Never throws.
 //
+// `onResponse(upstreamRes)` fires when the upstream's headers arrive and
+// `onData(chunk)` for every response byte chunk, both observe-only (the bytes are
+// piped unmodified either way; a throwing observer is ignored).
+//
 // `stallMs` (0 = off): a resettable silence timer on the response bytes. If no
 // byte arrives for `stallMs`, the generation is declared hung: the upstream leg
 // is destroyed (frees the GPU) and the settle is flagged `stalled`, so the
 // caller can release the lease with a distinct, auditable reason.
-function forward(req, res, body, upstream, { signal, onSettled, stallMs = 0 } = {}) {
+function forward(req, res, body, upstream, { signal, onSettled, onResponse, onData, stallMs = 0 } = {}) {
   return new Promise((resolve) => {
     let settled = false;
     let stalled = false;
@@ -155,8 +166,20 @@ function forward(req, res, body, upstream, { signal, onSettled, stallMs = 0 } = 
       { host: upstream.host, port: upstream.port, method: req.method, path: req.url, headers: stripHeaders(req.headers), agent: upstream.agent },
       (upstreamRes) => {
         res.writeHead(upstreamRes.statusCode ?? 502, stripHeaders(upstreamRes.headers));
+        try {
+          onResponse?.(upstreamRes);
+        } catch {
+          // observer problem, not a forwarding problem
+        }
         upstreamRes.pipe(res);
-        upstreamRes.on('data', armStall);
+        upstreamRes.on('data', (chunk) => {
+          armStall();
+          try {
+            onData?.(chunk);
+          } catch {
+            // observer problem, not a forwarding problem
+          }
+        });
         upstreamRes.on('end', settle);
         upstreamRes.on('close', settle);
       },
@@ -208,7 +231,7 @@ export async function startProxy({
       if (!res.headersSent) res.writeHead(413, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ error: 'body_too_large' }));
     }
-    const model = extractModel(body);
+    const { model, stream } = extractRequest(body);
     // Self-identification, not a secret: the client's instance name (e.g. "web"),
     // matching the instance it registered with the take-a-number daemon.
     const instance = typeof req.headers['x-tan-client'] === 'string' ? req.headers['x-tan-client'] : null;
@@ -218,10 +241,31 @@ export async function startProxy({
     try {
       const decision = await admit({ model, instance, claimToken, signal: controller.signal });
       const leaseId = decision.leaseId;
+      // Generation telemetry for the dashboard's tok/s graph. Streaming requests
+      // only: a non-streaming response arrives in one piece, so there is nothing
+      // to watch until it is over. From the moment the request goes out until the
+      // first token comes back the call is in PREFILL.
+      const progress = stream ? createProgressReporter({ client, leaseId }) : null;
+      let counter = null;
+      progress?.prefill();
       await forward(req, res, body, { ...up, agent }, {
         signal: controller.signal,
         stallMs,
+        onResponse: (upstreamRes) => {
+          // Only an SSE body is a token stream; an upstream error (JSON 4xx/5xx)
+          // is not, and stays "prefill" until the lease is released.
+          if (progress !== null && String(upstreamRes.headers['content-type'] ?? '').includes('text/event-stream')) {
+            counter = createTokenCounter();
+          }
+        },
+        onData: (chunk) => {
+          if (counter === null) return;
+          const count = counter.push(chunk);
+          if (count > 0) progress.tokens(count);
+        },
         onSettled: ({ stalled }) => {
+          // Flush pending tokens first: same socket as the release, so ordered.
+          progress?.close();
           // A watchdog kill releases with its own reason so the audit can tell
           // a hung-generation abort from a normal settle.
           if (leaseId) client.release(leaseId, stalled ? 'watchdog' : undefined);
