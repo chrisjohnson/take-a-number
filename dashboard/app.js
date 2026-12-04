@@ -146,7 +146,8 @@
       canvas: canvas,
       ctx: canvas.getContext('2d'),
       entries: [],
-      yMax: 10,
+      yMax: null, // seeded from the first frame's data
+      yLowSince: null,
       hoverX: null,
       w: 0, h: 0, dpr: 1,
       legendKey: '',
@@ -220,13 +221,13 @@
       holdMs: pollTimer !== null ? FALLBACK_POLL_MS * 1.5 : lib.HOLD_MS,
     });
     if (!model) return true;
-    // The axis ceiling eases: it jumps up fast so nothing is clipped, and relaxes
-    // slowly so one spike does not leave the line squashed forever, nor does a
-    // quiet moment make it twitch.
+    // The axis ceiling follows the data, but gently: it grows quickly so a live
+    // peak is never clipped, and shrinks only after a patient hold, slowly, so a
+    // tall peak scrolling off the left edge does not make the whole line inflate.
     var target = lib.niceCeil(Math.max(10, model.stats.peak * 1.15));
-    var tau = target > view.yMax ? 120 : 1800;
-    view.yMax += (target - view.yMax) * (1 - Math.exp(-Math.max(1, dtMs) / tau));
-    if (Math.abs(view.yMax - target) < 0.01) view.yMax = target;
+    var eased = lib.easeCeiling({ yMax: view.yMax, lowSince: view.yLowSince }, target, dtMs, performance.now());
+    view.yMax = eased.yMax;
+    view.yLowSince = eased.lowSince;
     view.ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
     lib.drawChart(view.ctx, w, h, model, {
       now: now,
