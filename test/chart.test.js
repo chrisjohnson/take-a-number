@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { ema, niceCeil, easeCeiling, CEIL_HOLD_MS, buildSeries, makeModel, drawChart, rgba, HOLD_MS } from '../dashboard/chart.js';
+import { ema, niceCeil, easeCeiling, CEIL_HOLD_MS, CEIL_SLACK, buildSeries, makeModel, drawChart, rgba, HOLD_MS } from '../dashboard/chart.js';
 import { createSimulator } from '../dashboard/sim.js';
 
 const T0 = 1_700_000_000_000;
@@ -35,16 +35,22 @@ test('ema holds a constant, and approaches a step without overshooting it', () =
   assert.ok(out.at(-1) > 99.9, 'and it does arrive');
 });
 
-test('niceCeil picks the next round axis ceiling', () => {
+test('niceCeil picks the next round axis ceiling, in steps no more than 1.5x apart', () => {
   assert.equal(niceCeil(0), 1);
   assert.equal(niceCeil(-4), 1);
-  assert.equal(niceCeil(7), 10);
-  assert.equal(niceCeil(11), 20);
+  assert.equal(niceCeil(7), 8);
+  assert.equal(niceCeil(11), 15);
   assert.equal(niceCeil(23), 25);
-  assert.equal(niceCeil(26), 50);
-  assert.equal(niceCeil(51), 100);
+  assert.equal(niceCeil(26), 30);
+  assert.equal(niceCeil(51), 60);
   assert.equal(niceCeil(100), 100);
-  assert.equal(niceCeil(0.03), 0.05);
+  assert.equal(niceCeil(101), 150);
+  let prev = niceCeil(1.01);
+  for (let v = 1.02; v < 5000; v *= 1.01) {
+    const next = niceCeil(v);
+    assert.ok(next >= v && next / prev <= 1.5 + 1e-9, `${v}: ${prev} -> ${next}`);
+    prev = next;
+  }
 });
 
 test('rgba converts hex and leaves anything else alone', () => {
@@ -325,8 +331,8 @@ test('a cold view starts at the data\'s scale instead of sweeping up from 10', (
   assert.equal(easeCeiling({ yMax: null, lowSince: null }, 500, 33, 0).yMax, 500);
 });
 
-test('a big jump up clears within about half a second', () => {
-  const s = runCeiling({ yMax: 10, lowSince: null }, 1000, 600);
+test('a big jump up clears within about two seconds', () => {
+  const s = runCeiling({ yMax: 10, lowSince: null }, 1000, 2000);
   assert.ok(s.yMax > 900, `yMax ${s.yMax}`);
 });
 
@@ -339,4 +345,36 @@ test('a wall-clock step backwards does not freeze the fall', () => {
 test('non-finite or non-positive targets leave the state alone', () => {
   const state = { yMax: 80, lowSince: null };
   for (const bad of [NaN, Infinity, 0, -5, undefined]) assert.deepEqual(easeCeiling(state, bad, 33, 0), state);
+});
+
+test('a target only a little below the ceiling never moves it (no breathing)', () => {
+  const s = runCeiling({ yMax: 100, lowSince: null }, 100 * CEIL_SLACK, CEIL_HOLD_MS * 4);
+  assert.equal(s.yMax, 100);
+  assert.equal(s.lowSince, null);
+});
+
+test('repeated bursts do not make the axis breathe: after the first one it moves less than 10% per second', () => {
+  // quiet for 60 s, then a 3 s burst at 60 tok/s every 20 s for ten minutes, on 33 ms frames
+  const window = 120_000;
+  const rateAt = (t) => (t >= 60_000 && (t - 60_000) % 20_000 < 3000 ? 60 : 0);
+  const peaks = [];
+  let s = { yMax: null, lowSince: null };
+  let worst = 1;
+  const trail = [];
+  for (let t = 0; t < 660_000; t += 33) {
+    peaks.push([t, rateAt(t)]);
+    while (peaks[0][0] < t - window) peaks.shift();
+    const peak = Math.max(...peaks.map(([, r]) => r));
+    s = easeCeiling(s, niceCeil(Math.max(10, peak * 1.15)), 33, t);
+    trail.push(s.yMax);
+    if (trail.length > 30) trail.shift();
+    if (t > 75_000) worst = Math.max(worst, Math.max(...trail) / Math.min(...trail));
+  }
+  assert.ok(worst < 1.1, `worst 1 s swing x${worst.toFixed(3)}`);
+});
+
+test('after a long lull the ceiling is still falling gently: a 10x drop is far from done after a minute', () => {
+  const s = runCeiling({ yMax: 100, lowSince: null }, 10, 60_000);
+  assert.ok(s.yMax > 12, `yMax ${s.yMax} after 60 s of silence`);
+  assert.ok(s.yMax < 100, 'but it has started');
 });

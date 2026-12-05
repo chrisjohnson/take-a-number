@@ -42,13 +42,17 @@ export function ema(values, bucketMs, tauMs = SMOOTH_MS) {
   return out;
 }
 
-/** The next "nice" axis ceiling at or above `value` (1, 2, 2.5, 5, 10 × 10^k). */
+// Round ceilings, fine enough that neighbouring steps are at most 1.5x apart: with
+// 1/2/2.5/5/10 the target lurched 2-2.5x every time the peak crossed a boundary.
+const NICE_STEPS = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+
+/** The next "nice" axis ceiling at or above `value` (NICE_STEPS × 10^k). */
 export function niceCeil(value) {
   if (!(value > 0)) return 1;
   const exp = Math.floor(Math.log10(value));
   const base = Math.pow(10, exp);
   const frac = value / base;
-  const step = frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 2.5 ? 2.5 : frac <= 5 ? 5 : 10;
+  const step = NICE_STEPS.find((n) => frac <= n * (1 + 1e-9)) ?? 10;
   return step * base;
 }
 
@@ -56,9 +60,10 @@ export function niceCeil(value) {
 // when a tall peak scrolls off the left edge the target halves in one step and
 // the whole line would visibly inflate. Growing must be quick (never clip a live
 // peak for long); shrinking must be slow and patient.
-export const CEIL_RISE_MS = 150; // time constant when the ceiling has to go up
-export const CEIL_HOLD_MS = 5000; // a lower ceiling must stay wanted this long before it starts to relax
-export const CEIL_FALL_MS = 9000; // time constant while relaxing
+export const CEIL_RISE_MS = 250; // time constant when the ceiling has to go up
+export const CEIL_HOLD_MS = 15000; // a lower ceiling must stay wanted this long before it starts to relax
+export const CEIL_FALL_MS = 40000; // time constant while relaxing
+export const CEIL_SLACK = 0.75; // a target within this fraction of the ceiling is not worth moving for
 
 /**
  * Ease an axis ceiling toward `target`. Pure: pass the previous state back in.
@@ -82,6 +87,8 @@ export function easeCeiling(state, target, dtMs, nowMs) {
     lowSince = null; // the data wants as much or more room again: restart the patience clock
     tau = CEIL_RISE_MS;
   } else {
+    // Slightly lower is not a reason to move: it would only make the line breathe.
+    if (target >= yMax * CEIL_SLACK) return { yMax, lowSince: null };
     if (lowSince === null) lowSince = nowMs;
     if (nowMs - lowSince < CEIL_HOLD_MS) return { yMax, lowSince };
     tau = CEIL_FALL_MS;
