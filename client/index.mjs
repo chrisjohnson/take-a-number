@@ -5,11 +5,21 @@
 // blocking.
 
 import { connect as netConnect } from 'node:net';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { hostname, userInfo } from 'node:os';
 
-export const VERSION = '0.4.0';
+// The package version, read from package.json when it sits beside client/. A
+// consumer that vendors only client/ (dsh-plugins depends on this subpath) has no
+// package.json, so a version that is merely informational falls back to 'unknown'
+// and never throws.
+export const VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+})();
 
 export class TanError extends Error {
   constructor(code, message) {
