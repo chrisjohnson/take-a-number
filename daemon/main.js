@@ -18,7 +18,16 @@ import { createMetrics } from './lib/metrics.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const VERSION = '0.4.0';
+// The release version lives in package.json (the Dockerfile ships it beside daemon/).
+// '0.0.0-unknown' only appears if that file is missing, which should be loud, not a
+// plausible-looking old number.
+const VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8')).version || '0.0.0-unknown';
+  } catch {
+    return '0.0.0-unknown';
+  }
+})();
 
 function parseArgs(argv) {
   const args = {
