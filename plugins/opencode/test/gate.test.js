@@ -48,7 +48,230 @@ test('mapped + immediate grant returns the claim headers and attribution fields'
   const headers = await gate({ model: 'big-moe', sessionID: 'ses_123', agent: 'build' });
   assert.deepEqual(headers, { 'x-tan-client': 'oc', 'x-tan-claim': 'tok-1' });
   assert.equal(tan.calls.acquire.length, 1);
-  assert.deepEqual(tan.calls.acquire[0], { model: 'big-moe', kind: 'opencode', session: 'ses_123', description: 'opencode · build' });
+  // No describe injected → the plugin's historical generic naming, with the
+  // agent preserved in `meta` (stored verbatim by the daemon).
+  assert.deepEqual(tan.calls.acquire[0], {
+    model: 'big-moe',
+    kind: 'opencode',
+    session: 'ses_123',
+    description: 'opencode · build',
+    meta: { agent: 'build' },
+  });
+});
+
+test('dsh-style naming: kind, sessionTitle, turn and the composed description', async () => {
+  const { tan, gate } = make({}, {
+    describe: async () => ({ kind: 'interactive-chat', sessionTitle: 'Fix the deploy script', turn: 7 }),
+  });
+  await gate({ model: 'big-moe', sessionID: 'ses_123', agent: 'build', messageID: 'msg_7' });
+  assert.deepEqual(tan.calls.acquire[0], {
+    model: 'big-moe',
+    kind: 'interactive-chat',
+    session: 'ses_123',
+    description: 'interactive-chat · turn 7 · “Fix the deploy script”',
+    sessionTitle: 'Fix the deploy script',
+    turn: 7,
+    meta: { agent: 'build' },
+  });
+});
+
+test('provider is never sent: it is the daemon’s routing key, not card metadata', async () => {
+  const { tan, gate } = make();
+  // The hook knows a providerID; the acquire fields must not carry it.
+  await gate({ model: 'big-moe', provider: 'apu', sessionID: 'ses_1', agent: 'build' });
+  assert.equal('provider' in tan.calls.acquire[0], false, JSON.stringify(tan.calls.acquire[0]));
+});
+
+test('a provider id that matches a configured model name does not map an unmapped model', async () => {
+  const { tan, gate } = make();
+  // 'big-moe' is queued; a cloud model whose providerID happens to equal it must
+  // still pass through unmapped, because the gate maps on the model alone.
+  const headers = await gate({ model: 'claude-haiku', provider: 'big-moe', sessionID: 'ses_1', agent: 'build' });
+  assert.deepEqual(headers, {});
+  assert.equal(tan.calls.acquire.length, 0);
+});
+
+test('naming reaches the daemon on the queued path too (promoted grant)', async () => {
+  const { tan, gate } = make(
+    { acquire: () => ({ status: 'queued', waiterId: 'w1', queue: 'apu', position: 1 }) },
+    { describe: async () => ({ kind: 'subagent', sessionTitle: 'Research the codes', turn: 2 }) },
+  );
+  await gate({ model: 'big-moe', sessionID: 'ses_9', agent: 'general' });
+  assert.equal(tan.calls.acquire[0].kind, 'subagent');
+  assert.equal(tan.calls.acquire[0].sessionTitle, 'Research the codes');
+  assert.equal(tan.calls.acquire[0].turn, 2);
+  assert.equal(tan.calls.acquire[0].description, 'subagent · turn 2 · “Research the codes”');
+});
+
+test('describe that throws falls back to the generic description (fail-open)', async () => {
+  const { tan, gate } = make({}, {
+    describe: async () => {
+      throw new Error('sdk exploded');
+    },
+  });
+  const headers = await gate({ model: 'big-moe', sessionID: 'ses_1', agent: 'build' });
+  assert.deepEqual(headers, { 'x-tan-client': 'oc', 'x-tan-claim': 'tok-1' });
+  assert.equal(tan.calls.acquire[0].description, 'opencode · build');
+  assert.equal(tan.calls.acquire[0].kind, 'opencode');
+  assert.equal(tan.calls.acquire[0].sessionTitle, undefined);
+  assert.equal(tan.calls.acquire[0].turn, undefined);
+});
+
+test('describe that rejects synchronously falls back too', async () => {
+  const { tan, gate } = make({}, {
+    describe: () => {
+      throw new Error('no client');
+    },
+  });
+  await gate({ model: 'big-moe', sessionID: 'ses_1', agent: 'build' });
+  assert.equal(tan.calls.acquire[0].description, 'opencode · build');
+});
+
+test('a hung describe is cut off by describeTimeoutMs and the call proceeds', async () => {
+  const { tan, gate } = make(
+    {},
+    {
+      describeTimeoutMs: 30,
+      describe: () => new Promise(() => {}), // never settles
+    },
+  );
+  const started = Date.now();
+  const headers = await gate({ model: 'big-moe', sessionID: 'ses_1', agent: 'build' });
+  assert.ok(Date.now() - started < 500, 'the naming ceiling must bound the wait');
+  assert.deepEqual(headers, { 'x-tan-client': 'oc', 'x-tan-claim': 'tok-1' });
+  assert.equal(tan.calls.acquire[0].description, 'opencode · build');
+});
+
+test('the gate hands describe an abort signal and fires it on overrun', async () => {
+  let sawSignal = null;
+  let aborted = false;
+  const { gate } = make(
+    {},
+    {
+      describeTimeoutMs: 20,
+      describe: ({ signal }) =>
+        new Promise((resolve) => {
+          sawSignal = signal;
+          signal?.addEventListener?.('abort', () => {
+            aborted = true;
+            resolve({});
+          });
+        }),
+    },
+  );
+  const headers = await gate({ model: 'big-moe', sessionID: 'ses_1', agent: 'build' });
+  assert.ok(sawSignal, 'describe must be given an AbortSignal');
+  assert.equal(aborted, true, 'the ceiling aborts the lookup it abandoned');
+  assert.deepEqual(headers, { 'x-tan-client': 'oc', 'x-tan-claim': 'tok-1' });
+});
+
+test('a describe that rejects when aborted still gates the call', async () => {
+  let aborted = false;
+  const { tan, gate } = make(
+    {},
+    {
+      describeTimeoutMs: 20,
+      describe: ({ signal }) =>
+        new Promise((resolve, reject) => {
+          signal?.addEventListener?.('abort', () => {
+            aborted = true;
+            reject(new Error('aborted'));
+          });
+        }),
+    },
+  );
+  const headers = await gate({ model: 'big-moe', sessionID: 'ses_1', agent: 'build' });
+  assert.equal(aborted, true, 'the abandoned lookup was cancelled, not left running');
+  assert.deepEqual(headers, { 'x-tan-client': 'oc', 'x-tan-claim': 'tok-1' });
+  assert.equal(tan.calls.acquire[0].description, 'opencode · build');
+});
+
+test('describe receives the session and message ids', async () => {
+  const seen = [];
+  const { gate } = make({}, { describe: async (args) => { seen.push(args); return {}; } });
+  await gate({ model: 'big-moe', sessionID: 'ses_9', agent: 'build', messageID: 'msg_3' });
+  assert.equal(seen[0].sessionID, 'ses_9');
+  assert.equal(seen[0].messageID, 'msg_3');
+});
+
+test('an injected title is re-cleaned: control characters gone, length clamped', async () => {
+  const { tan, gate } = make({}, {
+    describe: async () => ({
+      kind: 'interactive-chat',
+      sessionTitle: `Deploy\nfix \u001b[31mred\u001b[0m ${'y'.repeat(500)}`,
+      turn: 2,
+    }),
+  });
+  await gate({ model: 'big-moe', sessionID: 'ses_1', agent: 'build' });
+  const fields = tan.calls.acquire[0];
+  assert.equal(/[\u0000-\u001f\u007f]/.test(fields.sessionTitle), false, 'no control character reaches the wire');
+  assert.ok(fields.sessionTitle.length <= 160, `clamped, got ${fields.sessionTitle.length}`);
+  assert.ok(fields.description.length <= 160, `description clamped, got ${fields.description.length}`);
+});
+
+test('a placeholder title from describe is treated as no title', async () => {
+  const { tan, gate } = make({}, {
+    describe: async () => ({ kind: 'interactive-chat', sessionTitle: 'New session - 2026-11-16T16:34:05.580Z', turn: null }),
+  });
+  await gate({ model: 'big-moe', sessionID: 'ses_1', agent: 'build' });
+  assert.equal(tan.calls.acquire[0].sessionTitle, undefined);
+  assert.equal(tan.calls.acquire[0].description, 'opencode · build');
+});
+
+test('partial naming composes what it has: title without turn, turn without title', async () => {
+  const { tan: titled, gate: gateTitled } = make({}, { describe: async () => ({ kind: 'interactive-chat', sessionTitle: 'Notes', turn: null }) });
+  await gateTitled({ model: 'big-moe', sessionID: 's', agent: 'build' });
+  const { tan: counted, gate: gateCounted } = make({}, { describe: async () => ({ kind: 'interactive-chat', sessionTitle: null, turn: 3 }) });
+  await gateCounted({ model: 'big-moe', sessionID: 's', agent: 'build' });
+  assert.equal(titled.calls.acquire[0].description, 'interactive-chat · “Notes”');
+  assert.equal(titled.calls.acquire[0].sessionTitle, 'Notes');
+  assert.equal(counted.calls.acquire[0].description, 'interactive-chat · turn 3');
+  assert.equal(counted.calls.acquire[0].sessionTitle, undefined);
+});
+
+test('an opencode housekeeping agent names the call (title → set-title)', async () => {
+  const { tan, gate } = make({}, {
+    describe: async () => ({ kind: 'interactive-chat', sessionTitle: 'Fix the deploy script', turn: 4 }),
+  });
+  await gate({ model: 'big-moe', sessionID: 'ses_1', agent: 'title', messageID: 'msg_4' });
+  assert.equal(tan.calls.acquire[0].kind, 'set-title');
+  assert.equal(tan.calls.acquire[0].description, 'set-title · turn 4 · “Fix the deploy script”');
+  assert.deepEqual(tan.calls.acquire[0].meta, { agent: 'title' });
+});
+
+test('blank or nonsense naming values are ignored', async () => {
+  const { tan, gate } = make({}, { describe: async () => ({ kind: '', sessionTitle: '   ', turn: 0 }) });
+  await gate({ model: 'big-moe', sessionID: 'ses_1', agent: 'build' });
+  assert.equal(tan.calls.acquire[0].kind, 'opencode');
+  assert.equal(tan.calls.acquire[0].description, 'opencode · build');
+  assert.equal(tan.calls.acquire[0].sessionTitle, undefined);
+  assert.equal(tan.calls.acquire[0].turn, undefined);
+});
+
+test('every client-supplied string is sanitised before it reaches the daemon', async () => {
+  const { tan, gate } = make({}, {
+    describe: async () => ({ kind: 'interactive\u001bchat', sessionTitle: `Deploy\nfix ${'z'.repeat(400)}`, turn: 2 }),
+  });
+  await gate({
+    model: 'big-moe',
+    sessionID: `ses_1
+ses_2${'q'.repeat(400)}`,
+    agent: 'build\n',
+  });
+  const fields = tan.calls.acquire[0];
+  for (const [key, value] of Object.entries({ ...fields, sessionTitle: fields.sessionTitle ?? '', meta: JSON.stringify(fields.meta) })) {
+    assert.equal(/[\u0000-\u001f\u007f]/.test(String(value)), false, `${key} carries a control character`);
+    assert.ok(String(value).length <= 160, `${key} is ${String(value).length} long`);
+  }
+  assert.equal(fields.kind, 'interactive chat', 'the escape byte became a space, inert on any terminal');
+  assert.equal(fields.meta.agent, 'build', 'the trailing newline is trimmed away');
+  assert.equal(fields.session.length, 160, 'a runaway session id is clamped, not passed through');
+});
+
+test('no agent → no meta, generic description is just "opencode"', async () => {
+  const { tan, gate } = make();
+  await gate({ model: 'big-moe' });
+  assert.deepEqual(tan.calls.acquire[0], { model: 'big-moe', kind: 'opencode', description: 'opencode' });
 });
 
 test('mapped + queued long-polls to the grant and uses the grant token', async () => {
