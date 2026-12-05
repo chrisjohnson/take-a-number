@@ -13,6 +13,8 @@ import { createGate } from '../gate.mjs';
 import { createSessionMeta } from '../session-meta.mjs';
 import { server } from '../index.mjs';
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const dir = mkdtempSync(join(tmpdir(), 'tan-oc-plugin-'));
 const sockPath = join(dir, 'tan.sock');
 
@@ -156,7 +158,7 @@ test('the daemon records dsh-style naming built from opencode session data', { t
       queues: [{ queue: 'apu', models: ['big-moe'] }],
       describe: (args) => meta.describe(args),
     });
-    const headers = await gate({ model: 'big-moe', provider: 'apu', sessionID: 'ses_named', agent: 'build', messageID: 'msg_2' });
+    const headers = await gate({ model: 'big-moe', sessionID: 'ses_named', agent: 'build', messageID: 'msg_2' });
     assert.ok(headers['x-tan-claim'], 'naming must not disturb the claim path');
     const lease = leaseOf('ses_named');
     assert.ok(lease, 'the lease is live in the queue');
@@ -301,6 +303,80 @@ test('the plugin entry maps the opencode hook input onto dsh-style fields', { ti
     assert.equal(leaseOf('ses_hook').sessionTitle, 'Renamed by the bus');
   } finally {
     queues.snapshot().queues.forEach((q) => q.active.forEach((a) => queues.forceRelease(a.leaseId)));
+    hooks.dispose();
+  }
+});
+
+test('metaTimeoutMs raises the naming ceiling above the 250 ms default', { timeout: 10_000 }, async () => {
+  const slowSdk = () => ({
+    session: {
+      get: async () => {
+        await sleep(350);
+        return { data: { id: 'ses_slow', title: 'Slow but certain' } };
+      },
+      messages: async () => {
+        await sleep(350);
+        return { data: [{ info: { role: 'user', id: 'msg_1' } }] };
+      },
+    },
+  });
+  const hooks = await server(
+    { client: slowSdk() },
+    {
+      sock: sockPath,
+      tcp: '127.0.0.1:1',
+      instance: 'oc-slow',
+      metaTimeoutMs: 900,
+      queues: [{ queue: 'apu', models: ['big-moe'] }],
+    },
+  );
+  try {
+    const output = { headers: {} };
+    await hooks['chat.headers'](
+      { sessionID: 'ses_slow', agent: 'build', model: { id: 'big-moe', providerID: 'apu' }, message: { id: 'msg_1' } },
+      output,
+    );
+    const lease = leaseOf('ses_slow');
+    assert.ok(lease, 'the call was gated');
+    assert.equal(lease.sessionTitle, 'Slow but certain', 'the configured ceiling was honoured, not capped at 250 ms');
+    assert.equal(lease.turn, 1);
+  } finally {
+    for (const q of queues.snapshot().queues) for (const a of q.active) queues.forceRelease(a.leaseId);
+    hooks.dispose();
+  }
+});
+
+test('the default ceiling abandons a lookup slower than 250 ms and still gates', { timeout: 10_000 }, async () => {
+  const hooks = await server(
+    {
+      client: {
+        session: {
+          get: async () => {
+            await sleep(400);
+            return { data: { id: 'ses_late', title: 'Too slow' } };
+          },
+          messages: async () => {
+            await sleep(400);
+            return { data: [{ info: { role: 'user', id: 'msg_1' } }] };
+          },
+        },
+      },
+    },
+    { sock: sockPath, tcp: '127.0.0.1:1', instance: 'oc-late', queues: [{ queue: 'apu', models: ['big-moe'] }] },
+  );
+  try {
+    const started = Date.now();
+    const output = { headers: {} };
+    await hooks['chat.headers'](
+      { sessionID: 'ses_late', agent: 'build', model: { id: 'big-moe', providerID: 'apu' }, message: { id: 'msg_1' } },
+      output,
+    );
+    assert.ok(Date.now() - started < 350, 'the call did not wait for the slow lookup');
+    const lease = leaseOf('ses_late');
+    assert.equal(lease.description, 'opencode · build', 'fail-open to the generic label');
+    assert.ok(output.headers['x-tan-claim'], 'the call was gated regardless');
+  } finally {
+    for (const q of queues.snapshot().queues) for (const a of q.active) queues.forceRelease(a.leaseId);
     hooks.dispose();
   }
 });

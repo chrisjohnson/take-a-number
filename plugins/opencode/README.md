@@ -33,13 +33,21 @@ look alike on the dashboard:
 
 | field          | where it comes from                                                                                     |
 | -------------- | ------------------------------------------------------------------------------------------------------- |
-| `kind`         | the agent when opencode is doing housekeeping (`title` → `set-title`, `compaction` → `compaction`), otherwise the session: `subagent` if it has a `parentID`, `compaction` while `time.compacting` is set, `interactive-chat` for a normal chat session (`opencode` when none of that could be read) |
+| `kind`         | the agent when opencode is doing housekeeping (`title` → `set-title`, `compaction` → `compaction`, `summary` → `summary`), otherwise the session: `subagent` if it has a `parentID`, `compaction` while `time.compacting` is set, `interactive-chat` for a normal chat session (`opencode` when none of that could be read) |
 | `session`      | `chat.headers` input `sessionID`                                                                        |
-| `sessionTitle` | `client.session.get` → `title` (opencode's own generated title; the `New session - …` placeholder does not count) |
-| `turn`         | ordinal of the current user message: `client.session.messages` → index of `chat.headers` input `message.id` among the user messages |
+| `sessionTitle` | `client.session.get` → `title`, control-stripped and clamped to 160. opencode's own default titles (`New session - <ISO>`, `Child session - <ISO>`) do not count as a title |
+| `turn`         | ordinal of the current user message among the session's user messages, read from `client.session.messages` (see *Counting the turn*) |
 | `description`  | dsh's composition: `kind · turn N · “title”`, clamped to 160 chars                                       |
-| `provider`     | `chat.headers` input `model.providerID`                                                                  |
 | `meta`         | `{ agent }` — the opencode agent (`build`, `plan`, `general`, …), which the old generic label carried     |
+
+`provider` is deliberately **not** sent. The daemon reads `provider` on an acquire as
+an admission routing key (`queues.js` `queueFor` falls back to it) and never stores it
+on the lease, so sending it could move a call into a different queue while adding
+nothing to the card.
+
+`summary` is the one opencode housekeeping agent with no counterpart in dsh's kind
+vocabulary (call, interactive-chat, subagent, judge, set-title, compaction, generate,
+image-gen), so it joins the open set of kinds under its own name.
 
 Before / after for the same call:
 
@@ -49,8 +57,18 @@ interactive-chat · turn 3 · “Amanda Ohio carport solar permitting”
 ```
 
 A subagent's first call reads `subagent · turn 1 · “Research Ohio carport codes (@general
-subagent)”`, and opencode's own title call on a queued small model reads
-`set-title · turn 3 · “Amanda Ohio carport solar permitting”`.
+subagent)”`. opencode's own title call runs once, on the first user turn, while the
+session still carries its placeholder title, so it reads plain `set-title · turn 1`.
+
+### Counting the turn
+
+`session.messages` takes only `limit`, and it returns the **tail** of the history —
+there is no `before`/cursor parameter — so a window that comes back full has older
+messages missing and any ordinal counted inside it would be wrong. In that case the
+plugin reads the whole history once (same ceiling, same abort) and caches the result
+per user message, so it is not a per-call cost. If the message id cannot be found in
+a history it could count completely — not persisted yet, unknown, or the full read
+failed — the turn is simply omitted rather than guessed.
 
 `naming.mjs` reimplements dsh's `composeDescription` locally (this repo has zero
 runtime dependencies, so `dsh-plugins` cannot be imported) and its tests assert the
@@ -67,7 +85,8 @@ costs at most that much, then the call proceeds with whatever is already cached.
 Nothing known yet means the generic `opencode · <agent>` description, exactly as
 before. A failed lookup backs off (`titleRetryMs` / `turnRetryMs`) so a broken server
 costs one call rather than every call, and a lookup that ran past its ceiling is
-aborted rather than left to pile up.
+aborted — through a signal the gate hands every `describe()` — rather than left to
+pile up behind calls that already gave up on it.
 
 ## Configure
 

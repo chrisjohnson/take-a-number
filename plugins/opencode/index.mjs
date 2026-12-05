@@ -38,15 +38,17 @@ export const server = async (input, options = {}) => {
     capability: 'dynamic',
   });
   await tan.connect();
-  const meta = createSessionMeta({
-    client: input?.client,
-    timeoutMs: positiveOr(options.metaTimeoutMs, 250),
-  });
+  // One knob, two ceilings: the lookup bounds itself AND the gate abandons (and
+  // aborts) it after the same time, so a configured ceiling is never silently
+  // cut down to the default.
+  const metaTimeoutMs = positiveOr(options.metaTimeoutMs, 250);
+  const meta = createSessionMeta({ client: input?.client, timeoutMs: metaTimeoutMs });
   const { gate } = createGate({
     tan,
     instance,
     queues: Array.isArray(options.queues) ? options.queues : [],
     acquireTimeoutMs: positiveOr(options.acquireTimeoutMs, 600_000),
+    describeTimeoutMs: metaTimeoutMs,
     describe: (args) => meta.describe(args),
   });
   return {
@@ -54,7 +56,6 @@ export const server = async (input, options = {}) => {
       try {
         const headers = await gate({
           model: hookInput?.model?.id,
-          provider: hookInput?.model?.providerID,
           sessionID: hookInput?.sessionID,
           agent: hookInput?.agent,
           messageID: hookInput?.message?.id,

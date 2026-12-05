@@ -5,6 +5,7 @@ import {
   DESC_MAX,
   KIND,
   bounded,
+  clampText,
   cleanTitle,
   composeDescription,
   describeCall,
@@ -60,13 +61,65 @@ test('describeCall: dsh style once anything is known, generic before', () => {
   );
 });
 
-test('cleanTitle: the pre-title placeholder and blanks read as no title', () => {
+test('cleanTitle: opencode’s default titles are no title, look-alikes survive', () => {
+  // Exactly the two forms opencode generates (its own regex is anchored on the
+  // ISO timestamp): "New session - <ISO>" and "Child session - <ISO>".
   assert.equal(cleanTitle('New session - 2026-11-16T16:34:05.580Z'), null);
-  assert.equal(cleanTitle('new session - whatever'), null);
+  assert.equal(cleanTitle('Child session - 2026-11-16T16:34:05.580Z'), null);
+  // A real title that merely starts with those words is kept.
+  assert.equal(cleanTitle('New session notes from the retreat'), 'New session notes from the retreat');
+  assert.equal(cleanTitle('New Session'), 'New Session');
+  assert.equal(cleanTitle('new session'), 'new session');
+  assert.equal(cleanTitle('Child session handover'), 'Child session handover');
+  // A placeholder missing the timestamp is a real title as far as we know.
+  assert.equal(cleanTitle('New session - yesterday'), 'New session - yesterday');
   assert.equal(cleanTitle('   '), null);
   assert.equal(cleanTitle(undefined), null);
   assert.equal(cleanTitle(42), null);
   assert.equal(cleanTitle(' Fix the deploy script '), 'Fix the deploy script');
+});
+
+test('cleanTitle: control characters collapse to single spaces', () => {
+  assert.equal(cleanTitle('line one\nline two'), 'line one line two');
+  assert.equal(cleanTitle('tabs\tand\r\nbreaks'), 'tabs and breaks');
+  assert.equal(cleanTitle('NUL\0and ESC\u001b'), 'NUL and ESC');
+  assert.equal(cleanTitle('\u0000\u0001\u0002'), null);
+  assert.equal(/[\u0000-\u001f\u007f]/.test(cleanTitle('a\nb\u007fc\u001bd')), false);
+});
+
+test('cleanTitle: an ANSI escape sequence is neutralised', () => {
+  const cleaned = cleanTitle('\u001b[31mred\u001b[0m title');
+  assert.equal(cleaned.includes('\u001b'), false, 'the escape byte is gone, so nothing reaches a terminal');
+  assert.equal(cleaned, '[31mred [0m title');
+});
+
+test('cleanTitle: a runaway title is clamped, never split across a surrogate pair', () => {
+  const huge = cleanTitle('x'.repeat(5000));
+  assert.equal(huge.length, DESC_MAX);
+  assert.ok(huge.endsWith('…'));
+  const emoji = cleanTitle('🎉'.repeat(500));
+  assert.ok(emoji.length <= DESC_MAX, `clamped to ${DESC_MAX} UTF-16 units, got ${emoji.length}`);
+  assert.equal(emoji, '🎉'.repeat(79) + '…', 'characters are dropped whole');
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(emoji), false);
+});
+
+test('clampText bounds UTF-16 units and keeps characters whole', () => {
+  assert.equal(clampText('abc', 10), 'abc');
+  assert.equal(clampText('y'.repeat(300), 160).length, 160);
+  // 79 emoji = 158 units; the 80th would pass 159, so it is dropped whole.
+  assert.equal(clampText('🎉'.repeat(200), 160), '🎉'.repeat(79) + '…');
+  assert.equal(clampText('字'.repeat(300), 160), '字'.repeat(159) + '…');
+  // An emoji straddling the cut is not split.
+  const straddle = 'a'.repeat(158) + '🎉'.repeat(10);
+  const cut = clampText(straddle, 160);
+  assert.equal(cut, 'a'.repeat(158) + '…');
+  assert.equal(cut.length, 159);
+});
+
+test('composeDescription clamps without splitting a pair either', () => {
+  const text = composeDescription({ kind: 'interactive-chat', turn: 12, title: '🎉'.repeat(400) });
+  assert.ok(text.length <= DESC_MAX, `clamped to ${DESC_MAX} UTF-16 units, got ${text.length}`);
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text), false);
 });
 
 test('kindForSession: dsh vocabulary, opencode only when nothing is known', () => {
@@ -81,6 +134,10 @@ test('kindForSession: dsh vocabulary, opencode only when nothing is known', () =
 test('kindForAgent: opencode’s hidden housekeeping agents name their call', () => {
   assert.equal(kindForAgent('title'), KIND.settitle);
   assert.equal(kindForAgent('compaction'), KIND.compaction);
+  // dsh's vocabulary has nothing for opencode's session summary, so it joins
+  // the open set of kinds under its own name rather than being mislabelled a
+  // chat turn.
+  assert.equal(kindForAgent('summary'), 'summary');
   assert.equal(kindForAgent('build'), null);
   assert.equal(kindForAgent('general'), null);
   assert.equal(kindForAgent(undefined), null);
@@ -121,4 +178,20 @@ test('bounded: the losing work keeps running and is not awaited again', async ()
   assert.equal(await bounded(work, 2, 'timeout'), 'timeout');
   await new Promise((resolve) => setTimeout(resolve, 40));
   assert.equal(late, 'late');
+});
+
+const pendingTimeouts = () => process.getActiveResourcesInfo().filter((kind) => kind === 'Timeout').length;
+
+test('bounded clears its guard timer when the work wins the race', async () => {
+  const baseline = pendingTimeouts();
+  // Resolved off a microtask/immediate so the only Timeout in sight is the guard.
+  const work = new Promise((resolve) => setImmediate(() => resolve('x')));
+  assert.equal(await bounded(work, 5_000, 'fallback'), 'x');
+  assert.equal(pendingTimeouts(), baseline, 'a settled lookup leaves no timer behind');
+});
+
+test('bounded leaves no timer behind after it times out', async () => {
+  const baseline = pendingTimeouts();
+  assert.equal(await bounded(new Promise(() => {}), 5, 'fallback'), 'fallback');
+  assert.equal(pendingTimeouts(), baseline, 'the fired guard is gone');
 });

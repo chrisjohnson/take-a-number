@@ -8,17 +8,40 @@
 // like a dsh card. That package is a sibling checkout and this repo has zero
 // runtime dependencies, so the tiny formatter is reimplemented here and
 // unit-tested against dsh's documented examples (see test/naming.test.js).
+//
+// Nothing here is trusted to be well-formed: opencode supplies the title, and a
+// frame over 64 KiB kills the daemon connection, so every string that can reach
+// the wire is control-stripped and clamped to DESC_MAX UTF-16 units.
 
-/** The daemon clamps `description` to the same length. */
+/** The daemon clamps `description` to this; the wire frame is 64 KiB total. */
 export const DESC_MAX = 160;
 
-/** dsh's formatter, verbatim: `kind · turn N · “title”`, clamped to 160 chars. */
+/** C0 controls and DEL: newlines, tabs, ANSI escape bytes, NUL. */
+const CONTROL_RUN = /[\u0000-\u001f\u007f]+/g;
+
+/**
+ * Truncate to at most `max` UTF-16 units (the unit the daemon clamps in, and
+ * the unit the wire frame is measured in) without splitting a surrogate pair:
+ * an astral title (emoji, CJK extension) is cut between characters, never
+ * through one, because a lone surrogate is not valid JSON.
+ */
+export function clampText(text, max = DESC_MAX) {
+  if (typeof text !== 'string' || text.length <= max) return text;
+  const room = Math.max(0, max - 1); // leave a unit for the ellipsis
+  let kept = '';
+  for (const point of text) {
+    if (kept.length + point.length > room) break;
+    kept += point;
+  }
+  return `${kept}…`;
+}
+
+/** dsh's formatter, same output: `kind · turn N · “title”`, clamped to 160 chars. */
 export function composeDescription({ kind, turn, title } = {}) {
   const parts = [typeof kind === 'string' && kind !== '' ? kind : 'call'];
   if (Number.isInteger(turn) && turn >= 1) parts.push(`turn ${turn}`);
   if (typeof title === 'string' && title.trim() !== '') parts.push(`“${title.trim()}”`);
-  const text = parts.join(' · ');
-  return text.length > DESC_MAX ? `${text.slice(0, DESC_MAX - 1)}…` : text;
+  return clampText(parts.join(' · '));
 }
 
 /** Today's generic label, and the fallback whenever nothing better is known. */
@@ -38,17 +61,38 @@ export function describeCall({ kind, turn, title, agent } = {}) {
 }
 
 /**
- * opencode titles a session `New session - <ISO timestamp>` until its title
- * model has run; that placeholder is noise on a card, so it counts as "no
- * title yet" and the call keeps the generic description.
+ * opencode's own default titles, copied from its source: a session is titled
+ * `New session - <ISO>` (or `Child session - <ISO>` for a subagent session)
+ * until its title model has run. That placeholder is noise on a card, so it
+ * counts as "no title yet" and the call keeps the generic description.
+ *
+ * The match is anchored and requires the timestamp, so a real title that merely
+ * starts with those words (“New session notes from the retreat”) survives.
  */
-const PLACEHOLDER_TITLE = /^new session\b/i;
+const PLACEHOLDER_TITLE = /^(New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
-export function cleanTitle(value) {
+/**
+ * Make a client-supplied string safe for the wire: control characters
+ * (newlines, tabs, ANSI escapes, NUL) collapse to single spaces, the result is
+ * trimmed and clamped to `max` UTF-16 units. The daemon stores these verbatim
+ * and a frame over 64 KiB kills the connection, so nothing that came from
+ * opencode goes out unprocessed.
+ */
+export function sanitizeText(value, max = DESC_MAX) {
   if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (trimmed === '' || PLACEHOLDER_TITLE.test(trimmed)) return null;
-  return trimmed;
+  const cleaned = clampText(value.replace(CONTROL_RUN, ' ').trim(), max);
+  return cleaned === '' ? null : cleaned;
+}
+
+/**
+ * Normalise a session title: sanitizeText, plus opencode's own default titles
+ * reading as no title at all, so the call keeps its generic description instead
+ * of a card headed "New session - 2026-…".
+ */
+export function cleanTitle(value) {
+  const cleaned = sanitizeText(value);
+  if (cleaned === null || PLACEHOLDER_TITLE.test(cleaned)) return null;
+  return cleaned;
 }
 
 /**
@@ -60,6 +104,7 @@ export const KIND = {
   subagent: 'subagent',
   compaction: 'compaction',
   settitle: 'set-title',
+  summary: 'summary',
   unknown: 'opencode',
 };
 
@@ -67,10 +112,16 @@ export const KIND = {
  * opencode runs its housekeeping calls as hidden agents. When the hook names
  * one, that is a better kind than anything the session can tell us: a `title`
  * call is a set-title call whatever session it belongs to.
+ *
+ * dsh's vocabulary (KIND_MAP in its gate.mjs) is call, interactive-chat,
+ * subagent, judge, set-title, compaction, generate, image-gen — it has nothing
+ * for opencode's session-summary call, so `summary` joins the open set of
+ * kinds as its own name.
  */
 export const AGENT_KIND = {
   title: KIND.settitle,
   compaction: KIND.compaction,
+  summary: KIND.summary,
 };
 
 export function kindForAgent(agent) {
@@ -87,7 +138,8 @@ export function kindForSession({ parentID, compacting, known } = {}) {
 /**
  * Resolve `work`, but never later than `timeoutMs` and never rejected: a lookup
  * that is slow or broken yields `fallback` and the model call proceeds. The
- * `onTimeout` hook (an AbortController abort) stops the abandoned work.
+ * `onTimeout` hook (an AbortController abort) stops the abandoned work, and the
+ * guard timer is always cleared so a settled lookup leaves nothing pending.
  */
 export function bounded(work, timeoutMs, fallback = undefined, onTimeout) {
   const settled = Promise.resolve(work).then(

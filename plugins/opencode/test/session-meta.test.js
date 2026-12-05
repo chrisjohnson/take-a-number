@@ -5,17 +5,30 @@ import { createSessionMeta } from '../session-meta.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** A delay that never keeps the test process alive. */
-const stall = (ms) =>
-  new Promise((resolve) => {
+/**
+ * A delay that never keeps the test process alive, and that behaves like fetch:
+ * it rejects as soon as the caller's signal aborts.
+ */
+const stall = (ms, signal) =>
+  new Promise((resolve, reject) => {
     const timer = setTimeout(resolve, ms);
     if (typeof timer.unref === 'function') timer.unref();
+    signal?.addEventListener?.(
+      'abort',
+      () => {
+        clearTimeout(timer);
+        reject(Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }));
+      },
+      { once: true },
+    );
   });
 
 /**
  * A stand-in for the opencode SDK client (`input.client`). Records call counts
  * and the signal each call carried, and can be told to stall, fail or answer
- * with junk — every path the plugin has to survive.
+ * with junk — every path the plugin has to survive. `messages` may be a
+ * function of the request options, so a fake can answer the windowed call and
+ * the full-history call differently.
  */
 function makeClient(overrides = {}) {
   const calls = { get: 0, messages: 0, signals: [] };
@@ -23,22 +36,24 @@ function makeClient(overrides = {}) {
   const DEFAULT_MESSAGES = [{ info: { role: 'user', id: 'msg_1' } }];
   const sessionValue = 'session' in overrides ? overrides.session : DEFAULT_SESSION;
   const messagesValue = 'messages' in overrides ? overrides.messages : DEFAULT_MESSAGES;
-  const answer = async (value, delayMs, error) => {
-    if (delayMs) await stall(delayMs);
+  const answer = async (data, delayMs, error, signal) => {
+    if (delayMs) await stall(delayMs, signal);
     if (error !== undefined) throw error;
-    return typeof value === 'function' ? value() : value;
+    return { data };
   };
   const session = {
     get: async (options) => {
       calls.get += 1;
       calls.signals.push(options?.signal ?? null);
-      return answer({ data: sessionValue }, overrides.getDelayMs, overrides.getError);
+      const value = typeof sessionValue === 'function' ? sessionValue(options) : sessionValue;
+      return answer(value, overrides.getDelayMs, overrides.getError, overrides.ignoreSignal ? undefined : options?.signal);
     },
     messages: async (options) => {
       calls.messages += 1;
       calls.messagesQuery = options?.query;
       calls.signals.push(options?.signal ?? null);
-      return answer({ data: messagesValue }, overrides.messagesDelayMs, overrides.messagesError);
+      const value = typeof messagesValue === 'function' ? messagesValue(options) : messagesValue;
+      return answer(value, overrides.messagesDelayMs, overrides.messagesError, overrides.ignoreSignal ? undefined : options?.signal);
     },
   };
   return { client: { session }, calls };
@@ -184,7 +199,9 @@ test('a timed-out lookup is aborted', async () => {
 });
 
 test('a late answer still lands in the cache for the next call', async () => {
-  const { client, calls } = makeClient({ getDelayMs: 60, messagesDelayMs: 60, messages: userMessages(2) });
+  // A client that does not honour the abort (an SDK without signal support):
+  // the call is abandoned, but its answer is still folded into the cache.
+  const { client, calls } = makeClient({ ignoreSignal: true, getDelayMs: 60, messagesDelayMs: 60, messages: userMessages(2) });
   const meta = createSessionMeta({ client, timeoutMs: 20 });
   assert.equal((await meta.describe({ sessionID: 'ses_1', messageID: 'msg_2' })).sessionTitle, null);
   await sleep(120);
@@ -234,14 +251,141 @@ test('observe() ignores junk and sessions this process is not gating', async () 
   assert.equal((await meta.describe({ sessionID: 'ses_1', messageID: 'msg_1' })).sessionTitle, 'Fix the deploy script');
 });
 
-test('sessions are bounded: the oldest is evicted first', async () => {
-  const { client } = makeClient();
+test('the oldest session is evicted: it costs a fresh lookup, a retained one does not', async () => {
+  const { client, calls } = makeClient();
   const meta = createSessionMeta({ client, maxSessions: 2 });
   await meta.describe({ sessionID: 'ses_a', messageID: 'msg_1' });
   await meta.describe({ sessionID: 'ses_b', messageID: 'msg_1' });
+  const afterTwo = calls.get;
+  assert.equal(afterTwo, 2, 'both sessions were read once');
+
+  await meta.describe({ sessionID: 'ses_b', messageID: 'msg_1' });
+  assert.equal(calls.get, afterTwo, 'a retained session is served from the cache');
+
+  await meta.describe({ sessionID: 'ses_c', messageID: 'msg_1' }); // pushes ses_a out
+  const afterThree = calls.get;
+  await meta.describe({ sessionID: 'ses_a', messageID: 'msg_1' });
+  assert.equal(calls.get, afterThree + 1, 'the evicted session had to be read again');
   await meta.describe({ sessionID: 'ses_c', messageID: 'msg_1' });
-  // 'ses_a' is gone; re-describing it costs a fresh lookup rather than throwing.
-  assert.equal((await meta.describe({ sessionID: 'ses_a', messageID: 'msg_1' })).turn, 1);
+  assert.equal(calls.get, afterThree + 1, 'the newest session survived the eviction');
+});
+
+test('a describe leaves no pending timer behind once its lookups settle', async () => {
+  const { client } = makeClient({ messages: userMessages(1) });
+  const meta = createSessionMeta({ client, timeoutMs: 5_000 });
+  const timeouts = () => process.getActiveResourcesInfo().filter((kind) => kind === 'Timeout').length;
+  const baseline = timeouts();
+  const out = await meta.describe({ sessionID: 's', messageID: 'msg_1' });
+  assert.equal(out.sessionTitle, 'Fix the deploy script');
+  assert.equal(timeouts(), baseline, 'the naming guard was cleared, not left to burn for 5 s');
+});
+
+test('a describe whose lookup was abandoned leaves no pending timer either', async () => {
+  let release = null;
+  const { client } = makeClient();
+  // A get that only settles when the test says so: no timer of its own can be
+  // confused with the guard timer under test.
+  client.session.get = () => new Promise((resolve) => { release = () => resolve({ data: { id: 's', title: 'Too late' } }); });
+  client.session.messages = () => Promise.resolve({ data: userMessages(1) });
+  const meta = createSessionMeta({ client, timeoutMs: 20 });
+  const timeouts = () => process.getActiveResourcesInfo().filter((kind) => kind === 'Timeout').length;
+  const baseline = timeouts();
+  const out = await meta.describe({ sessionID: 's', messageID: 'msg_1' });
+  assert.equal(out.sessionTitle, null, 'the ceiling won the race');
+  release();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(timeouts(), baseline, 'the abandoned lookup cleared its guard timer');
+});
+
+test('observe() alone makes the kind inferable: read is not the same as titled', async () => {
+  const { client } = makeClient({ session: null }); // the get yields nothing usable
+  const meta = createSessionMeta({ client });
+  assert.equal((await meta.describe({ sessionID: 'ses_o', messageID: 'msg_1' })).kind, 'opencode');
+  meta.observe({
+    type: 'session.updated',
+    properties: { info: { id: 'ses_o', title: 'Child session - 2026-11-16T16:34:05.580Z', parentID: 'ses_root' } },
+  });
+  const out = await meta.describe({ sessionID: 'ses_o', messageID: 'msg_1' });
+  assert.equal(out.kind, 'subagent', 'the pushed session info settled the kind');
+  assert.equal(out.sessionTitle, null, 'the placeholder is still not a title');
+});
+
+test('a placeholder pushed on the bus does not stall the real title lookup', async () => {
+  let clock = 0;
+  const PLACEHOLDER = { id: 'ses_p', title: 'New session - 2026-11-16T16:34:05.580Z' };
+  const { client } = makeClient({ session: PLACEHOLDER });
+  const meta = createSessionMeta({ client, now: () => clock });
+  assert.equal((await meta.describe({ sessionID: 'ses_p', messageID: 'msg_1' })).sessionTitle, null);
+  // opencode pushes an update that still carries the placeholder (t = 2000).
+  clock = 2_000;
+  meta.observe({ type: 'session.updated', properties: { info: PLACEHOLDER } });
+  // The title model finishes; the next call must be allowed to go and look.
+  client.session.get = async () => ({ data: { id: 'ses_p', title: 'Real at last' } });
+  clock = 3_100;
+  assert.equal((await meta.describe({ sessionID: 'ses_p', messageID: 'msg_1' })).sessionTitle, 'Real at last');
+});
+
+test('concurrent describes for different user messages each get their own turn', async () => {
+  const { client } = makeClient({ messages: userMessages(2) });
+  const meta = createSessionMeta({ client });
+  const [first, second] = await Promise.all([
+    meta.describe({ sessionID: 'ses_1', messageID: 'msg_1' }),
+    meta.describe({ sessionID: 'ses_1', messageID: 'msg_2' }),
+  ]);
+  assert.equal(first.turn, 1, 'the first turn must not be swallowed by the second');
+  assert.equal(second.turn, 2);
+});
+
+test('the caller’s abort signal cancels the in-flight SDK requests', async () => {
+  const { client, calls } = makeClient({ getDelayMs: 5_000, messagesDelayMs: 5_000 });
+  const meta = createSessionMeta({ client, timeoutMs: 5_000 });
+  const controller = new AbortController();
+  const pending = meta.describe({ sessionID: 'ses_1', messageID: 'msg_1', signal: controller.signal });
+  await sleep(20);
+  assert.equal(calls.get, 1, 'still in flight before the abort');
+  controller.abort();
+  const out = await pending; // the jobs reject on abort, so describe returns
+  assert.equal(out.sessionTitle, null);
+  const signals = calls.signals.filter((s) => s !== null);
+  assert.ok(signals.length > 0 && signals.every((s) => s.aborted === true), 'every request was aborted');
+});
+
+test('a describe given an already-aborted signal does not reach the server', async () => {
+  const { client, calls } = makeClient();
+  const meta = createSessionMeta({ client });
+  const controller = new AbortController();
+  controller.abort();
+  const out = await meta.describe({ sessionID: 'ses_1', messageID: 'msg_1', signal: controller.signal });
+  assert.equal(out.sessionTitle, null);
+  assert.equal(calls.messages, 0);
+});
+
+test('a session longer than the window is counted from the whole history', async () => {
+  const full = userMessages(500);
+  const { client } = makeClient({
+    // opencode returns the tail of the history for a `limit` query and the
+    // whole history when unbounded: only the second can prove an ordinal.
+    messages: (options) => (options?.query?.limit !== undefined ? full.slice(-200) : full),
+  });
+  const meta = createSessionMeta({ client });
+  const out = await meta.describe({ sessionID: 'ses_1', messageID: 'msg_500' });
+  assert.equal(out.turn, 500, 'the window ordinal (200) would be a wrong number');
+});
+
+test('a truncated window that cannot be completed yields no turn', async () => {
+  const full = userMessages(500);
+  const { client } = makeClient({
+    messages: (options) => (options?.query?.limit !== undefined ? full.slice(-200) : null),
+  });
+  const meta = createSessionMeta({ client });
+  assert.equal((await meta.describe({ sessionID: 'ses_1', messageID: 'msg_500' })).turn, null);
+});
+
+test('a message id that is not in the history yields no turn', async () => {
+  const { client } = makeClient({ messages: userMessages(3) });
+  const meta = createSessionMeta({ client });
+  const out = await meta.describe({ sessionID: 'ses_1', messageID: 'msg_not_here' });
+  assert.equal(out.turn, null, 'the window count is not this call’s turn');
 });
 
 test('a client without a session namespace is inert', async () => {
