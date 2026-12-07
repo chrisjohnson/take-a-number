@@ -28,8 +28,7 @@ GPU; the food is a model slot.*
 - **Fail-open.** If the daemon is down, callers pass straight through after ~300 ms. The
   queue never becomes a reason your models are unreachable.
 - **Live dashboard** with real-time tokens/second, prefill detection, per-call cards, force
-  release and cancel, and live limit changes. It works with no daemon too (**Simulate Load**
-  in the footer).
+  release and cancel, and live limit changes.
 - **Auditable.** Every grant, wait and release is logged as JSONL; Prometheus metrics at
   `/metrics`.
 - **Zero runtime dependencies.** Node 20+ and nothing else, for the daemon, client, proxy,
@@ -50,7 +49,7 @@ TAN_SOCK=/tmp/tan.sock TAN_CONFIG=./my-config.json TAN_AUDIT=./audit node daemon
 open http://127.0.0.1:4100/
 ```
 
-Then send your model traffic through the proxy so it queues:
+Then send your model traffic through the proxy so it queues (or use an [integration](#integrations)):
 
 ```sh
 node proxy/main.js --upstream 127.0.0.1:8000 --listen 127.0.0.1:4140   # your OpenAI-compatible server
@@ -69,7 +68,46 @@ node bin/tan tail --limit 20                                   # recent audit ev
 
 No GPU handy? Open the dashboard and press **Simulate Load** at the bottom of the page.
 
-## Using the client library
+## Integrations
+
+Plugins make a tool queue **before** it calls the model, so it can show "waiting, position 2"
+instead of a hung request. Each names its calls on the dashboard (session title, turn,
+kind) and is fail-open.
+
+### opencode
+
+The plugin ships in this repo ([`plugins/opencode`](plugins/opencode/README.md)). Add it to
+`opencode.json` and point the provider's `baseURL` at the [admission proxy](docs/proxy.md)
+(the proxy is what claims and releases the lease):
+
+```jsonc
+{
+  "plugin": [
+    ["/path/to/take-a-number/plugins/opencode", {
+      "queues": [
+        { "queue": "gpu-0", "models": ["llama-3.1-70b", "qwen-72b-*"] },
+        { "queue": "gpu-1", "models": ["llama-3.1-8b"] }
+      ]
+    }]
+  ]
+}
+```
+
+### dsh (DeepSeek Harness)
+
+The plugin lives in [`dsh-plugins`](https://github.com/chrisjohnson/dsh-plugins/tree/main/packages/take-a-number)
+(`dsh-take-a-number`), which is where `dsh plugin add` installs from. It also adds an
+Activity page and a composer dock for queued sessions:
+
+```sh
+dsh plugin --profile web add "git+https://github.com/chrisjohnson/dsh-plugins.git#dsh-take-a-number-v0.1.10&path:/packages/take-a-number"
+```
+
+### Anything else
+
+Put the [admission proxy](docs/proxy.md) in front of the model server and point the tool's
+base URL at it: no plugin needed, every request queues. To queue from your own code, use the
+client library:
 
 ```js
 import { TanClient, withLease } from 'take-a-number/client';
@@ -85,9 +123,9 @@ const result = await withLease(
 );
 ```
 
-The `harness`/`instance` pair is the caller's identity on the dashboard. `description`,
-`session`, `sessionTitle`, `turn` and `kind` are shown on the call's card verbatim. An
-[opencode plugin](plugins/opencode/README.md) is included.
+The `harness`/`instance` pair is the caller's identity on the dashboard; `description`,
+`session`, `sessionTitle`, `turn` and `kind` are shown on the call's card verbatim. The
+wire contract for other languages is in [docs/protocol.md](docs/protocol.md).
 
 ## Documentation
 
