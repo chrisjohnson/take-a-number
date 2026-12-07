@@ -31,8 +31,9 @@ export const server = async (input, options = {}) => {
   if (options.enabled === false) return {};
   const instance = typeof options.instance === 'string' && options.instance !== '' ? options.instance : 'opencode';
   const tan = new TanClient({
-    sock: typeof options.sock === 'string' && options.sock !== '' ? options.sock : '/run/take-a-number/tan.sock',
-    tcp: typeof options.tcp === 'string' && options.tcp !== '' ? options.tcp : '127.0.0.1:4100',
+    // undefined falls through to the client's own default: $TAN_SOCK / $TAN_TCP, then the built-ins
+    sock: typeof options.sock === 'string' && options.sock !== '' ? options.sock : undefined,
+    tcp: typeof options.tcp === 'string' && options.tcp !== '' ? options.tcp : undefined,
     harness: 'opencode',
     instance,
     capability: 'dynamic',

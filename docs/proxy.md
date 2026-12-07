@@ -1,0 +1,79 @@
+# Admission proxy
+
+Client-side plugins make queueing **opt-in per harness**. Anything else that talks to your
+model server directly — a raw `curl`, another agent, a benchmark — would bypass the queue
+and trample the GPU. The admission proxy closes that gap: it sits in front of an
+OpenAI-compatible server (LiteLLM, vLLM, llama.cpp server, Ollama's `/v1`, …) and makes
+queueing **mandatory for every request**, while keeping two entry postures that share one
+FIFO queue.
+
+```
+ client ──► proxy :4140 ──► your model server :4000
+               │
+               └── daemon (UDS): checkout / acquire / release / progress
+```
+
+- **Compliant clients** have already reserved their turn in the daemon (they idle their own
+  loop while they wait). Their request carries an `x-tan-client: <instance>` header; the proxy
+  `checkout`s the matching held lease and forwards it straight through. No second acquire,
+  no double counting.
+- **Non-compliant clients** send a normal request. The proxy `acquire`s a lease on their
+  behalf and **holds the HTTP request open** until their turn, then forwards. To the caller
+  it is just a slow response.
+
+The proxy is a **gate, not a transformer**: request and response bytes pass through
+unmodified (SSE token streams included). It adds one local round-trip to the daemon per
+request, about 0.4 ms measured (`test/proxy-perf.test.js` asserts a generous bound on every
+test run).
+
+```sh
+node proxy/main.js --upstream 127.0.0.1:4000 --listen 127.0.0.1:4140
+```
+
+Flags and environment variables: [configuration](configuration.md#proxy).
+
+## Behaviour
+
+- **Model selection.** The `model` field of the (buffered, ≤ 64 MB) JSON body selects the
+  queue, using the daemon's own model→queue map. Missing or unparseable model = unmapped.
+- **Compliant admission.** `x-tan-client: <instance>` (plus `x-tan-claim: <token>` for
+  dynamic clients) and a mapped model → `checkout`. The instance name is the client's
+  self-identity, the name it registered with the daemon; it is not a secret. What admits the
+  request depends on the identity's registered **capability**:
+  - **static** (the default; for callers that cannot inject a per-call header): admitted by
+    identity alone, **one request per grant**. The first request claims the held lease, a
+    second falls to the hard queue. Name spoofing is possible but visible in the audit, and
+    your model server's own API key is still the security layer.
+  - **dynamic** (callers that can present a header): the daemon mints a **one-time claim
+    token** at grant, valid for 30 s. The client presents it as `x-tan-claim`; the daemon
+    validates and consumes it. A missing, lapsed or wrong token falls to the hard queue.
+- **Grant TTL.** A granted slot not claimed within 30 s is freed back to the queue.
+  In-flight and unlimited leases are exempt.
+- **Hard queue / unmapped.** `acquire` (a real lease for a mapped model, an unlimited lease
+  for an unmapped one), long-poll until granted, forward, release when the response settles.
+- **Fail-open.** Daemon unreachable → forward without queueing (logged).
+- **Abort.** A client that goes away while queued cancels its waiter. While forwarding, the
+  upstream leg is destroyed and the lease released.
+- **Watchdog.** A held lease whose response produces **no bytes for 15 minutes** (a wedged
+  worker, a client stuck mid-stream) is a hung generation. The proxy kills the upstream leg,
+  ends the client's response cleanly and releases the lease with the audited reason
+  `watchdog`. The threshold is *no bytes*, not *total duration*, so long generations are
+  never touched. Tune with `--stall-ms` (0 disables).
+- **`/healthz`** returns 200 for health checks and is never queued.
+
+`release` is idempotent, so split ownership is safe: the proxy releases when the forwarded
+request settles and a compliant client may also release its own lease; the second one is
+a no-op.
+
+## Throughput telemetry
+
+Only the proxy sees the response stream, so for **streaming** requests (`"stream": true`) it
+watches the SSE bytes as they pass (still unmodified) and sends `progress` messages to the
+daemon: `prefill` when the request goes out, then batched token counts (≤ 4 messages/s per
+request). That feeds the dashboard's tokens-per-second graph.
+
+A **token is one SSE chunk that carries generated text** (content, reasoning or tool-call
+deltas). Servers emit one chunk per token, so this is an approximation by design; a server
+that batches several tokens per chunk reads low. Non-streaming requests and calls that do
+not go through the proxy report nothing, and telemetry is fire-and-forget: it can never
+block or fail a call.

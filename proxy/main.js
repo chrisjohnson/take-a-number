@@ -6,6 +6,8 @@
 //
 //   node proxy/main.js --upstream 127.0.0.1:4000 --listen 127.0.0.1:4140 \
 //     --sock /run/take-a-number/tan.sock --instance tan-proxy
+//
+// Every flag has an environment variable (see --help); flag > env > default.
 
 import http from 'node:http';
 import { createServer } from 'node:http';
@@ -33,18 +35,21 @@ const STRIP = new Set([
 ]);
 
 function parseArgs(argv) {
+  const envStall = process.env.TAN_STALL_MS === undefined || process.env.TAN_STALL_MS === '' ? NaN : Number(process.env.TAN_STALL_MS);
   const args = {
-    upstream: '127.0.0.1:4000',
-    listen: '127.0.0.1:4140',
-    sock: '/run/take-a-number/tan.sock',
-    tcp: '127.0.0.1:4100',
-    instance: 'tan-proxy',
-    stallMs: STALL_MS,
+    upstream: process.env.TAN_UPSTREAM || '127.0.0.1:4000',
+    listen: process.env.TAN_LISTEN || '127.0.0.1:4140',
+    sock: process.env.TAN_SOCK || '/run/take-a-number/tan.sock',
+    tcp: process.env.TAN_TCP || '127.0.0.1:4100',
+    instance: process.env.TAN_INSTANCE || 'tan-proxy',
+    stallMs: Number.isFinite(envStall) && envStall >= 0 ? envStall : STALL_MS,
+    help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     const value = argv[i + 1];
-    if (key === '--upstream') { args.upstream = value; i += 1; }
+    if (key === '--help' || key === '-h') args.help = true;
+    else if (key === '--upstream') { args.upstream = value; i += 1; }
     else if (key === '--listen') { args.listen = value; i += 1; }
     else if (key === '--sock') { args.sock = value; i += 1; }
     else if (key === '--tcp') { args.tcp = value; i += 1; }
@@ -53,10 +58,29 @@ function parseArgs(argv) {
       const ms = Number(value);
       args.stallMs = Number.isFinite(ms) && ms >= 0 ? ms : STALL_MS;
       i += 1;
+    } else {
+      process.stderr.write(`take-a-number proxy: unknown argument: ${key}\n`);
+      process.exit(2);
     }
   }
   return args;
 }
+
+const HELP = `take-a-number admission proxy
+
+usage: node proxy/main.js [options]
+
+Sits in front of an OpenAI-compatible server and makes every request take a
+number in the daemon's queue. Flag > environment variable > default.
+
+  --upstream HOST:PORT  server to forward to          $TAN_UPSTREAM  (default 127.0.0.1:4000)
+  --listen HOST:PORT    where the proxy accepts calls $TAN_LISTEN    (default 127.0.0.1:4140)
+  --sock PATH           daemon UDS                    $TAN_SOCK      (default /run/take-a-number/tan.sock)
+  --tcp HOST:PORT       daemon TCP fallback           $TAN_TCP       (default 127.0.0.1:4100)
+  --instance NAME       identity the proxy registers  $TAN_INSTANCE  (default tan-proxy)
+  --stall-ms MS         kill a generation that sends  $TAN_STALL_MS   (default 900000 = 15 min,
+                        no bytes for this long                         0 disables)
+`;
 
 function splitHostPort(value, fallbackPort) {
   const [host, port] = value.split(':');
@@ -313,6 +337,10 @@ const isMain = (() => {
 })();
 if (isMain) {
   const args = parseArgs(process.argv.slice(2));
+  if (args.help) {
+    process.stdout.write(HELP);
+    process.exit(0);
+  }
   startProxy(args).catch((error) => {
     // eslint-disable-next-line no-console
     console.error('take-a-number proxy failed to start:', error);

@@ -1,0 +1,123 @@
+# Configuration
+
+take-a-number has three moving parts, and each is configured the same way:
+**command-line flag > environment variable > built-in default.** Nothing needs root;
+the defaults are system paths only because that is what a service install wants.
+
+- [Queue config file](#queue-config-file) — what queues exist and which models they serve
+- [Daemon](#daemon) · [Proxy](#proxy) · [Client, CLI and plugins](#client-cli-and-plugins)
+- [Running as a regular user](#running-as-a-regular-user)
+
+## Queue config file
+
+A JSON file (`--config` / `TAN_CONFIG`, default `/etc/take-a-number/config.json`).
+A complete example is in [`examples/config.json`](../examples/config.json).
+
+```json
+{
+  "queues": [
+    { "id": "gpu-0", "limit": 1, "models": ["llama-3.1-70b", "qwen-72b-*"] },
+    { "id": "gpu-1", "limit": 3, "models": ["llama-3.1-8b", "qwen-7b-*"] },
+    { "id": "cloud", "unlimited": true, "models": ["gpt-*", "claude-*"] }
+  ],
+  "unmapped": "unlimited",
+  "queueLimit": 1000
+}
+```
+
+| key | default | meaning |
+| --- | --- | --- |
+| `queues[].id` | *(required)* | queue name, shown on the dashboard and in metrics. Unique. |
+| `queues[].limit` | `1` | concurrency: how many calls may hold a lease at once. Integer ≥ 1. Match it to what the hardware can really run in parallel (e.g. the server's number of parallel slots). |
+| `queues[].unlimited` | `false` | `true` (or `"limit": null`) removes the cap but keeps the queue on the dashboard — useful to *watch* a backend you do not want to throttle. |
+| `queues[].models` | `[]` | model names this queue serves. Exact names, or names with `*` wildcards (`qwen-*`, `*-mini`). Exact names win over patterns; among patterns the first one listed wins. A model may belong to only one queue. |
+| `unmapped` | `"unlimited"` | what to do with a model that matches no queue: `"unlimited"` lets it through ungated, `"reject"` refuses the call. |
+| `queueLimit` | `1000` | maximum waiters per queue; further callers are rejected with `QUEUE_FULL`. |
+
+The file is validated at start-up. A mistake — duplicate queue id, a model listed under
+two queues, `limit: 0`, a malformed `models` list — stops the daemon with an exit code
+of 2 and a message naming the file and the field; unknown keys (usually typos) print a
+warning. Check a file without starting anything:
+
+```sh
+node daemon/main.js --check --config ./config.json
+```
+
+A missing file is not an error: the daemon starts with no queues and every call passes
+through ungated (visible on the dashboard, handy for a first look).
+
+The **Limits** dialog on the dashboard (and the `set-limits` protocol request) changes
+limits, the unmapped policy and the queue bound live, and writes them back to this file
+so they survive a restart. If the file is read-only the change still applies until the
+next restart and a warning is logged.
+
+Which name is matched? The proxy matches the request body's `"model"` field; the
+client/plugins match the `model` they pass to `acquire`. Use the names your callers
+actually send (for LiteLLM that is the `model_name`, not the underlying provider id).
+
+## Daemon
+
+`node daemon/main.js [options]`
+
+| flag | env | default | |
+| --- | --- | --- | --- |
+| `--sock PATH` | `TAN_SOCK` | `/run/take-a-number/tan.sock` | Unix socket for the protocol (mode 0777: any local user may connect) |
+| `--tcp HOST:PORT` | `TAN_TCP` | `127.0.0.1:4100` | protocol + HTTP API + dashboard. Loopback only. |
+| `--config PATH` | `TAN_CONFIG` | `/etc/take-a-number/config.json` | the [queue config](#queue-config-file) |
+| `--audit DIR` | `TAN_AUDIT` | `/var/lib/take-a-number/audit` | daily JSONL audit files, 14-day retention |
+| `--dashboard DIR` | `TAN_DASHBOARD` | `<repo>/dashboard` | static dashboard files |
+| `--auth-token T` | `TAN_AUTH_TOKEN` | *(empty: open)* | require `?token=T` on `/api/*` |
+| `--allow-non-loopback` | `TAN_ALLOW_NON_LOOPBACK=1` | off | permit a non-loopback `--tcp`; containers only |
+| `--check` | | | validate the config and exit |
+| `--version` / `--help` | | | |
+
+The daemon refuses to bind TCP anywhere but loopback unless `--allow-non-loopback` is
+given. That is deliberate: there is no authentication on the protocol, so the security
+model is "only local processes can reach it". See [deployment](deployment.md) for exposing
+the dashboard safely.
+
+## Proxy
+
+`node proxy/main.js [options]` — see [proxy.md](proxy.md) for what it does.
+
+| flag | env | default | |
+| --- | --- | --- | --- |
+| `--upstream HOST:PORT` | `TAN_UPSTREAM` | `127.0.0.1:4000` | the OpenAI-compatible server to forward to |
+| `--listen HOST:PORT` | `TAN_LISTEN` | `127.0.0.1:4140` | where the proxy accepts model traffic |
+| `--sock PATH` | `TAN_SOCK` | `/run/take-a-number/tan.sock` | daemon socket |
+| `--tcp HOST:PORT` | `TAN_TCP` | `127.0.0.1:4100` | daemon TCP fallback |
+| `--instance NAME` | `TAN_INSTANCE` | `tan-proxy` | identity the proxy registers under |
+| `--stall-ms MS` | `TAN_STALL_MS` | `900000` | kill a generation that sends no bytes for this long (`0` disables) |
+
+## Client, CLI and plugins
+
+`TanClient` (and therefore the `tan` CLI, the proxy and the opencode plugin) reads
+`TAN_SOCK` and `TAN_TCP` when no explicit `sock`/`tcp` option is passed, so pointing a
+whole machine at a non-default daemon is two environment variables:
+
+```sh
+export TAN_SOCK=$XDG_RUNTIME_DIR/tan.sock
+export TAN_TCP=127.0.0.1:4100
+tan status
+```
+
+If the daemon is unreachable the client degrades to a pass-through after ~300 ms
+(`degradedAfterMs`); see the fail-open invariant in the [architecture notes](architecture.md).
+
+## Running as a regular user
+
+No root, no system directories:
+
+```sh
+mkdir -p ~/.local/share/take-a-number
+cp examples/config.json ~/.config/take-a-number.json      # edit the queues and models
+
+export TAN_SOCK="${XDG_RUNTIME_DIR:-/tmp}/take-a-number.sock"
+export TAN_CONFIG=~/.config/take-a-number.json
+export TAN_AUDIT=~/.local/share/take-a-number/audit
+
+node daemon/main.js                  # terminal 1
+tan status                           # terminal 2 (same env)
+```
+
+Then open <http://127.0.0.1:4100/>.

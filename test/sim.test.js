@@ -21,13 +21,13 @@ const keysOf = (value) => Object.keys(value).sort();
 function daemonFrame(now) {
   const queues = new Queues({
     queues: [
-      { id: 'r9700-egpu', limit: 1, models: ['medium-dense', 'medium-moe'] },
-      { id: 'strix-apu', limit: 3, models: ['small-dense', 'big-moe'] },
+      { id: 'gpu-0', limit: 1, models: ['medium-dense', 'medium-moe'] },
+      { id: 'gpu-1', limit: 3, models: ['small-dense', 'big-moe'] },
     ],
     now: () => now,
   });
-  const client = { host: 'local-ai-machine', version: '0.7.0' };
-  queues.registerIdentity('id-a', { ...client, harness: 'dsh', instance: 'web', pid: 41, user: 'dsh' });
+  const client = { host: 'workstation', version: '0.7.0' };
+  queues.registerIdentity('id-a', { ...client, harness: 'chat-ui', instance: 'web', pid: 41, user: 'svc' });
   queues.registerIdentity('id-b', { ...client, harness: 'opencode', instance: 'tui', pid: 42, user: 'chris' });
   queues.registerIdentity('id-c', { ...client, harness: 'tan-cli', instance: 'shell', pid: 43, user: 'chris' });
   queues.acquire({ identityId: 'id-a', model: 'medium-dense', kind: 'chat', description: 'summarising', session: 'aa11', sessionTitle: 'kanban build', turn: 2, modality: 'text' });
@@ -69,8 +69,8 @@ test('a simulated frame carries the same top-level fields as a daemon frame', ()
 test('a simulated frame carries the same queue, entry and identity fields as a daemon frame', () => {
   const sim = simFrame(11, T0 + 1000);
   const real = daemonFrame(T0);
-  const realQueue = real.queues.find((q) => q.id === 'r9700-egpu');
-  const simQueue = sim.queues.find((q) => q.id === 'r9700-egpu');
+  const realQueue = real.queues.find((q) => q.id === 'gpu-0');
+  const simQueue = sim.queues.find((q) => q.id === 'gpu-0');
   assert.ok(simQueue, 'the default topology mirrors the box queues');
   assert.deepEqual(keysOf(simQueue), keysOf(realQueue));
 
@@ -111,10 +111,10 @@ test('a simulated frame is internally consistent the way a snapshot is', () => {
   }));
 });
 
-test('the default topology mirrors the box config (strix-apu 3, r9700-egpu 1)', () => {
+test('the default topology is a fast single-slot queue and a slower three-slot one', () => {
   const byId = Object.fromEntries(DEFAULT_QUEUES.map((q) => [q.id, q.limit]));
-  assert.equal(byId['strix-apu'], 3);
-  assert.equal(byId['r9700-egpu'], 1);
+  assert.equal(byId['gpu-1'], 3);
+  assert.equal(byId['gpu-0'], 1);
 });
 
 test('the default simulated uptime stays under an hour so the KPI renders seconds', () => {
@@ -300,13 +300,13 @@ test('tok/s is plausible, and decode dips while a call is prefilling', () => {
   const sim = createSimulator({ seed: 9, now: T0 });
   let frame;
   for (let t = T0 + 1000; t <= T0 + 300_000; t += 1000) frame = sim.tick(t);
-  const strix = frame.queues.find((q) => q.id === 'strix-apu').throughput;
-  const rate = (i) => strix.tokens[i] * (1000 / strix.bucketMs);
+  const slowQueue = frame.queues.find((q) => q.id === 'gpu-1').throughput;
+  const rate = (i) => slowQueue.tokens[i] * (1000 / slowQueue.bucketMs);
   const during = [];
   const clear = [];
-  strix.tokens.forEach((tokens, i) => {
+  slowQueue.tokens.forEach((tokens, i) => {
     if (tokens === 0) return; // idle buckets say nothing about prefill stalls
-    (strix.prefill[i] > 0.5 ? during : clear).push(rate(i));
+    (slowQueue.prefill[i] > 0.5 ? during : clear).push(rate(i));
   });
   const mean = (list) => list.reduce((a, b) => a + b, 0) / list.length;
   assert.ok(during.length > 3 && clear.length > 3, `need both populations (${during.length}/${clear.length})`);

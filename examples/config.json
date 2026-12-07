@@ -1,0 +1,9 @@
+{
+  "queues": [
+    { "id": "gpu-0", "limit": 1, "models": ["llama-3.1-70b", "qwen-72b-*"] },
+    { "id": "gpu-1", "limit": 3, "models": ["llama-3.1-8b", "qwen-7b-*", "nomic-embed-text"] },
+    { "id": "cloud", "unlimited": true, "models": ["gpt-*", "claude-*"] }
+  ],
+  "unmapped": "unlimited",
+  "queueLimit": 1000
+}

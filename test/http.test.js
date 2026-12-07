@@ -125,6 +125,18 @@ test('POST /api/set-limits applies a small body that arrives with the request he
   assert.equal(gpu.unlimited, false);
 });
 
+test('POST /api/set-limits accepts a limits-only body and applies unmapped', async () => {
+  const post = (payload) => fetch(`http://127.0.0.1:${openPort}/api/set-limits`, { method: 'POST', body: JSON.stringify(payload) });
+  const before = await (await fetch(`http://127.0.0.1:${openPort}/api/status`)).json();
+  const res = await post({ queues: before.queues.map((q) => ({ id: q.id, limit: 2 })), unmapped: 'reject' });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).settings.unmapped, 'reject');
+  const after = await (await fetch(`http://127.0.0.1:${openPort}/api/status`)).json();
+  assert.equal(after.settings.unmapped, 'reject');
+  assert.equal(after.queues[0].limit, 2);
+  await post({ queues: before.queues.map((q) => ({ id: q.id, limit: q.limit })), unmapped: before.settings.unmapped });
+});
+
 test('POST /api/cancel and /api/force-release read a small body too', async () => {
   for (const [path, body, key] of [['/api/cancel', { waiterId: 'nope' }, 'cancelled'], ['/api/force-release', { leaseId: 'nope' }, 'released']]) {
     const res = await fetch(`http://127.0.0.1:${openPort}${path}`, { method: 'POST', body: JSON.stringify(body) });

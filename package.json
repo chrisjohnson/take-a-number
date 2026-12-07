@@ -1,7 +1,26 @@
 {
   "name": "take-a-number",
-  "version": "0.9.2",
-  "description": "Global model-call queue and lease service: one FIFO queue per GPU, per-process identity leases, an admission proxy in front of litellm, audit trail, dashboard.",
+  "version": "0.10.0",
+  "description": "A fair, shared FIFO queue for the model calls on your machine: per-GPU queues, crash-safe leases, an admission proxy for any OpenAI-compatible server, audit trail and a live dashboard. Zero dependencies.",
+  "keywords": [
+    "llm",
+    "gpu",
+    "queue",
+    "scheduler",
+    "openai-compatible",
+    "local-llm",
+    "inference",
+    "lease",
+    "dashboard"
+  ],
+  "homepage": "https://github.com/chrisjohnson/take-a-number#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chrisjohnson/take-a-number.git"
+  },
+  "bugs": {
+    "url": "https://github.com/chrisjohnson/take-a-number/issues"
+  },
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -23,11 +42,15 @@
     "proxy",
     "dashboard",
     "bin",
-    "plugins"
+    "plugins",
+    "docs",
+    "examples",
+    "LICENSE"
   ],
   "scripts": {
-    "test": "node --test test/*.test.js",
+    "test": "node --test test/*.test.js plugins/opencode/test/*.test.js",
     "start": "node daemon/main.js",
-    "start:proxy": "node proxy/main.js"
+    "start:proxy": "node proxy/main.js",
+    "check-config": "node daemon/main.js --check"
   }
 }

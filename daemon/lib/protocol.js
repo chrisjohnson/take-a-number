@@ -312,11 +312,12 @@ export function handleConnection(socket, deps, initialData) {
           return;
         }
         case 'set-limits': {
-          const { queues: nextQueues, queueLimit } = msg;
+          const { queues: nextQueues, queueLimit, unmapped } = msg;
           if (!Array.isArray(nextQueues)) return fail(id, 'BAD_REQUEST', 'set-limits needs a queues array');
           try {
             queues.configure(nextQueues.map((entry) => ({ ...entry, limit: entry.unlimited === true ? Infinity : entry.limit })));
             if (Number.isInteger(queueLimit) && queueLimit >= 1) queues.queueLimit = queueLimit;
+            if (unmapped === 'unlimited' || unmapped === 'reject') queues.unmapped = unmapped;
           } catch (error) {
             return fail(id, 'BAD_CONFIG', String(error?.message ?? error));
           }
