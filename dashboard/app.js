@@ -650,7 +650,7 @@
     var on = simMode !== null;
     simButton.setAttribute('aria-pressed', on ? 'true' : 'false');
     simButton.classList.toggle('is-on', on);
-    simButton.textContent = on ? 'Stop simulating' : 'Simulate';
+    simButton.textContent = on ? 'Stop Simulating' : 'Simulate Load';
     simButton.title = on
       ? 'Frames are being generated locally — click to return to the live feed'
       : 'Drive the dashboard from a locally simulated feed (no daemon needed)';
@@ -876,8 +876,9 @@
       '</div>';
     }).join('');
     document.getElementById('mc-limit-rows').innerHTML = rows || '<div class="mc-empty">No queues configured.</div>';
-    document.getElementById('mc-queue-limit').value = 1000;
-    document.getElementById('mc-unmapped').value = 'unlimited';
+    var settings = lastFrame.settings || {};
+    document.getElementById('mc-queue-limit').value = settings.queueLimit || 1000;
+    document.getElementById('mc-unmapped').value = settings.unmapped === 'reject' ? 'reject' : 'unlimited';
     modal.hidden = false;
   }
 

@@ -28,7 +28,7 @@ the waiter is cancelled and the call passes through (the proxy then hard-queues 
 
 ## Card naming
 
-A card is named from the same fields dsh names its cards from, so the two harnesses
+A card is named from the same fields the dsh harness uses for its cards, so the two
 look alike on the dashboard:
 
 | field          | where it comes from                                                                                     |
@@ -53,10 +53,10 @@ Before / after for the same call:
 
 ```
 opencode · build
-interactive-chat · turn 3 · “Amanda Ohio carport solar permitting”
+interactive-chat · turn 3 · “Migrate the billing schema”
 ```
 
-A subagent's first call reads `subagent · turn 1 · “Research Ohio carport codes (@general
+A subagent's first call reads `subagent · turn 1 · “Research index options (@general
 subagent)”`. opencode's own title call runs once, on the first user turn, while the
 session still carries its placeholder title, so it reads plain `set-title · turn 1`.
 
@@ -99,8 +99,8 @@ pile up behind calls that already gave up on it.
       {
         "instance": "opencode",
         "queues": [
-          { "queue": "strix-apu", "models": ["small-dense", "big-moe", "small-moe", "image-gen"] },
-          { "queue": "r9700-egpu", "models": ["medium-dense", "medium-moe"] }
+          { "queue": "gpu-0", "models": ["llama-3.1-70b", "qwen-72b-*"] },
+          { "queue": "gpu-1", "models": ["llama-3.1-8b", "qwen-7b-*"] }
         ]
       }
     ]
@@ -115,13 +115,13 @@ Options (all optional):
 | `enabled` | `true` | set `false` to load a no-op plugin |
 | `instance` | `opencode` | the client's self-identity (shown in the daemon/dashboard) |
 | `queues` | `[]` | mirror of the daemon's model→queue map; models absent here pass through with no daemon round-trip. A stale view degrades to pass-through, never to a brick. |
-| `sock` | `/run/take-a-number/tan.sock` | daemon UDS |
-| `tcp` | `127.0.0.1:4100` | daemon TCP fallback |
+| `sock` | `$TAN_SOCK`, else `/run/take-a-number/tan.sock` | daemon UDS |
+| `tcp` | `$TAN_TCP`, else `127.0.0.1:4100` | daemon TCP fallback |
 | `acquireTimeoutMs` | `600000` | bounded wait for a grant while queued |
 | `metaTimeoutMs` | `250` | hard ceiling on the session title/turn lookup before a call is gated |
 
 The provider `baseURL` must point at the admission proxy (e.g.
-`http://127.0.0.1:4140/v1`), not litellm directly — the proxy is what claims and
+`http://127.0.0.1:4140/v1`), not the model server directly — the proxy is what claims and
 releases the lease.
 
 ## Tests

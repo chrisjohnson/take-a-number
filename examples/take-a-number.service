@@ -1,0 +1,28 @@
+# /etc/systemd/system/take-a-number.service
+#
+# Runs the daemon as its own unprivileged user. Create it first:
+#   sudo useradd --system --home /var/lib/take-a-number --create-home take-a-number
+#   sudo install -d -o take-a-number /etc/take-a-number
+#   sudo cp examples/config.json /etc/take-a-number/config.json
+[Unit]
+Description=take-a-number model-call queue
+After=network.target
+
+[Service]
+User=take-a-number
+# Adjust to wherever you cloned / installed the repo and your node binary.
+ExecStart=/usr/bin/node /opt/take-a-number/daemon/main.js
+# RuntimeDirectory creates /run/take-a-number (the default socket location).
+RuntimeDirectory=take-a-number
+StateDirectory=take-a-number
+Environment=TAN_CONFIG=/etc/take-a-number/config.json
+Environment=TAN_AUDIT=/var/lib/take-a-number/audit
+# Uncomment to require ?token=... on the HTTP API (see docs/deployment.md):
+#Environment=TAN_AUTH_TOKEN=change-me
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/take-a-number
+
+[Install]
+WantedBy=multi-user.target

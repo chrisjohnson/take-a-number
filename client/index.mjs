@@ -46,8 +46,8 @@ export function deriveUser(getUserInfo) {
 export class TanClient {
   /**
    * @param {object} opts
-   * @param {string} [opts.sock] UDS path (default /run/take-a-number/tan.sock)
-   * @param {string} [opts.tcp]  TCP host:port (default 127.0.0.1:4100)
+   * @param {string} [opts.sock] UDS path (default $TAN_SOCK, else /run/take-a-number/tan.sock)
+   * @param {string} [opts.tcp]  TCP host:port (default $TAN_TCP, else 127.0.0.1:4100)
    * @param {string} opts.harness  'dsh' | 'opencode' | …
     * @param {string} [opts.instance] 'web' | 'lab-<name>' | …
     * @param {string} [opts.user]
@@ -57,8 +57,8 @@ export class TanClient {
     * @param {number} [opts.degradedAfterMs] flip to fail-open after this long unreachable (default 300)
     */
    constructor({
-     sock = '/run/take-a-number/tan.sock',
-     tcp = '127.0.0.1:4100',
+     sock = process.env.TAN_SOCK || '/run/take-a-number/tan.sock',
+     tcp = process.env.TAN_TCP || '127.0.0.1:4100',
      harness,
      instance = 'default',
      user,

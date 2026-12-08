@@ -21,12 +21,12 @@
  */
 
 /**
- * Default queue topology: mirrors the box's /etc/take-a-number/config.json so a
- * simulated dashboard looks like the real one.
+ * Default queue topology for a simulated dashboard: a fast single-slot GPU and a
+ * slower three-slot one, so the demo shows both a short queue and a busy one.
  */
 export const DEFAULT_QUEUES = [
-  { id: 'r9700-egpu', limit: 1, models: ['medium-dense', 'medium-moe'], tokPerSec: 44 },
-  { id: 'strix-apu', limit: 3, models: ['small-dense', 'big-moe', 'small-moe', 'image-gen'], tokPerSec: 15 },
+  { id: 'gpu-0', limit: 1, models: ['medium-dense', 'medium-moe'], tokPerSec: 44 },
+  { id: 'gpu-1', limit: 3, models: ['small-dense', 'big-moe', 'small-moe', 'image-gen'], tokPerSec: 15 },
 ];
 
 // The throughput window, mirrored from daemon/lib/throughput.js: 240 buckets of
@@ -62,23 +62,23 @@ export function createRng(seed) {
   };
 }
 
-const HOST = 'local-ai-machine';
+const HOST = 'workstation';
 const HARNESS_POOL = [
-  { harness: 'dsh', instance: 'web', user: 'dsh' },
-  { harness: 'dsh', instance: 'kanban', user: 'dsh' },
-  { harness: 'dsh', instance: 'goal', user: 'dsh' },
-  { harness: 'dsh', instance: 'subagent', user: 'dsh' },
-  { harness: 'opencode', instance: 'tui', user: 'chris' },
-  { harness: 'opencode', instance: 'review', user: 'chris' },
-  { harness: 'tan-cli', instance: 'shell', user: 'chris' },
-  { harness: 'litellm', instance: 'proxy', user: 'tan' },
+  { harness: 'chat-ui', instance: 'web', user: 'svc' },
+  { harness: 'agent', instance: 'planner', user: 'svc' },
+  { harness: 'agent', instance: 'worker', user: 'svc' },
+  { harness: 'agent', instance: 'subagent', user: 'svc' },
+  { harness: 'opencode', instance: 'tui', user: 'dev' },
+  { harness: 'opencode', instance: 'review', user: 'dev' },
+  { harness: 'tan-cli', instance: 'shell', user: 'dev' },
+  { harness: 'bench', instance: 'sweep', user: 'dev' },
 ];
 const KINDS = ['chat', 'chat', 'chat', 'chat', 'reason', 'embed', 'image'];
 const CLIENT_VERSIONS = ['0.7.0', '0.7.0', '0.7.0', '0.6.1'];
 const MODALITIES = ['text', 'text', 'text', 'text', 'image+text'];
 const SESSION_TITLES = [
-  'kanban build', 'dashboard polish', 'nightly eval', 'nixos rebase', 'log triage',
-  'proxy load test', 'tokenizer bench', 'docs pass', 'flake cleanup', 'review: leases',
+  'release build', 'dashboard polish', 'nightly eval', 'schema migration', 'log triage',
+  'proxy load test', 'tokenizer bench', 'docs pass', 'lint cleanup', 'review: leases',
   'embed backfill', 'vision smoke', 'queue metrics', 'backup verify', 'prompt sweep',
 ];
 const DESCRIPTIONS = [
@@ -89,7 +89,7 @@ const DESCRIPTIONS = [
   'classifying inbound support mail',
   'generating the hero image',
   'comparing two tokenizer configs',
-  'reading the grafana snapshot',
+  'reading the metrics snapshot',
   'replaying yesterday traffic',
   'checking the fifo invariant',
 ];
@@ -500,6 +500,7 @@ export function createSimulator(options = {}) {
       uptimeMs: Math.max(0, now - startedAt),
       version,
       totals: { active: totalActive, waiting: totalWaiting },
+      settings: { unmapped: 'unlimited', queueLimit: 1000 },
       queues: providers,
       identities: identityRows,
     };

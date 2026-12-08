@@ -20,8 +20,9 @@ for (let i = 1; i < argv.length; i += 1) {
   }
 }
 
-const SOCK = process.env.TAN_SOCK ?? '/run/take-a-number/tan.sock';
-const TCP = process.env.TAN_TCP ?? '127.0.0.1:4100';
+// TAN_SOCK / TAN_TCP are read by TanClient itself (client/index.mjs); the defaults live there.
+const SOCK = process.env.TAN_SOCK || undefined;
+const TCP = process.env.TAN_TCP || undefined;
 
 function fail(message) {
   process.stderr.write(`tan: ${message}\n`);

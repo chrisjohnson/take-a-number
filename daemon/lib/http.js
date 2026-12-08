@@ -138,6 +138,7 @@ export function httpHandler({ queues, audit, feed, version, uptimeMs, persistCon
         }
         queues.configure(payload.queues.map((entry) => ({ ...entry, limit: entry.unlimited === true ? Infinity : entry.limit })));
         if (Number.isInteger(payload.queueLimit) && payload.queueLimit >= 1) queues.queueLimit = payload.queueLimit;
+        if (payload.unmapped === 'unlimited' || payload.unmapped === 'reject') queues.unmapped = payload.unmapped;
         try {
           persistConfig();
         } catch {

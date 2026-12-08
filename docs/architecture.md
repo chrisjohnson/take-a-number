@@ -1,0 +1,80 @@
+# Architecture
+
+```
+                 ┌────────────────────────── daemon ──────────────────────────┐
+ chat app ─┐     │  UDS  /run/take-a-number/tan.sock   (protocol)              │
+ agent ────┼ tan ├─ TCP  127.0.0.1:4100 (protocol + HTTP API + dashboard)      │
+ opencode ─┤ client                                                            │
+ tan CLI ──┘     │  one FIFO per queue · leases · identities · audit           │
+                 └───────────────────────────▲─────────────────────────────────┘
+                                             │ checkout / acquire / release / progress
+                          ┌──────────────────┴─────────────┐
+ any HTTP client ────────►│ admission proxy (proxy/main.js) ├──► OpenAI-compatible server
+ (curl, agents, benches)  └─────────────────────────────────┘
+```
+
+## Components
+
+| path | what |
+| --- | --- |
+| `daemon/lib/queues.js` | the state machine: queues, leases, waiters, identities. Pure; no I/O, no timers. |
+| `daemon/lib/protocol.js` | connection protocol, long-polls, the event feed |
+| `daemon/lib/config.js` | queue config parsing and validation |
+| `daemon/lib/throughput.js` | per-queue tokens/s, busy and prefill ring (500 ms buckets) |
+| `daemon/lib/http.js` | HTTP surface: dashboard, JSON API, optional token auth |
+| `daemon/lib/metrics.js` | Prometheus exposition, rendered by hand |
+| `daemon/lib/audit.js` | append-only JSONL audit, 14-day retention |
+| `daemon/main.js` | entrypoint: UDS + TCP, routing by first line, lifecycle |
+| `client/index.mjs` | `TanClient` and `withLease` (zero dependencies) |
+| `proxy/` | the admission proxy; `lib/admit.js` is its pure admission decision |
+| `plugins/opencode/` | an [opencode](https://opencode.ai) plugin that gates its calls |
+| `bin/tan` | CLI: `status`, `acquire`, `tail`, `force-release`, `version` |
+| `dashboard/` | static dashboard, served by the daemon; `sim.js` is its offline simulator |
+
+## Invariants
+
+These are what the test suite protects; changes should not weaken them.
+
+1. **Identity lifetime = connection lifetime.** Close ⇒ leases released, waiters cancelled.
+   No TTL timers anywhere in the state machine, so a crashed process frees its slots without
+   a clock. (The daemon runs one coarse sweep that frees *granted-but-never-claimed* slots,
+   outside the state machine.)
+2. **Fail-open.** The client degrades to pass-through when the daemon is down (~300 ms).
+   The queue is never a hard dependency for a model call.
+3. **Strict FIFO per queue.** No preemption, no priorities. Draining only promotes the head
+   of the line.
+4. **A drain-promoted lease keeps its own id** and can be released by it.
+5. **Tearing down an identity cancels its waiters before releasing its leases**, so a drain
+   never re-promotes the identity being torn down.
+6. **Loopback only.** The daemon refuses any TCP bind that is not 127.0.0.1/localhost
+   unless explicitly told it is inside a container.
+7. **Metadata is verbatim.** `kind`, `description`, `session`, `sessionTitle`, `turn`,
+   `modality` and `meta` are stored, echoed and audited as given (description clamped to
+   160 characters). The daemon does not interpret them.
+8. **Zero runtime dependencies** in the daemon, client, proxy, CLI and dashboard.
+
+## The throughput graph
+
+The dashboard's headline chart is **tokens per second over the last two minutes**, per queue
+and stacked across all queues, drawn on a canvas that glides left in real time. It answers
+"are we humming along, or are sessions taxing the GPU?":
+
+- the filled line is throughput (a bold 1.5 s-smoothed line over the faint raw 500 ms buckets);
+- hatched orange bands with a solid strip on the floor mark **prefill**: a call's prompt
+  being processed, no token back yet;
+- the dashed step line is **call / no call**.
+
+Hover for the numbers under the cursor. Idle time is not averaged into anything: the line
+sits at zero. The daemon keeps a ring of 500 ms wall-clock-aligned buckets per queue,
+advanced lazily like the rest of the state machine, exposed as `queue.throughput` in
+`status`: `{ bucketMs, endAt, tokens[], busy[], prefill[], open, total }`. The dashboard
+tracks the daemon's clock from each frame's `asOf`, so a browser clock that is off by
+seconds does not misplace the graph.
+
+## Dashboard without a daemon
+
+`dashboard/sim.js` mints daemon-shaped frames locally. **Simulate Load** (in the page
+footer) starts it on demand, and it starts by itself when the live feed goes offline, so
+the page is never dead and can be demoed with no daemon at all. `test/sim.test.js` checks
+simulated frames against a snapshot built by the real state machine, so the two cannot
+drift apart.

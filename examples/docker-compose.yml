@@ -1,0 +1,31 @@
+# Daemon + admission proxy in front of an OpenAI-compatible server on the host.
+# The daemon's dashboard is published on host loopback only.
+services:
+  tan:
+    image: ghcr.io/chrisjohnson/take-a-number:latest   # build locally with `docker build -t take-a-number .` if you prefer
+    restart: unless-stopped
+    user: "1000:1000"                            # a uid that can write the mounted dirs
+    ports:
+      - "127.0.0.1:4100:4100"
+    volumes:
+      - tan-run:/run/take-a-number
+      - ./config.json:/etc/take-a-number/config.json
+      - tan-audit:/var/lib/take-a-number/audit
+    # environment:
+    #   TAN_AUTH_TOKEN: change-me
+
+  tan-proxy:
+    image: ghcr.io/chrisjohnson/take-a-number:latest
+    restart: unless-stopped
+    depends_on: [tan]
+    command: ["node", "proxy/main.js", "--upstream", "host.docker.internal:4000", "--listen", "0.0.0.0:4140"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:4140:4140"
+    volumes:
+      - tan-run:/run/take-a-number
+
+volumes:
+  tan-run:
+  tan-audit:

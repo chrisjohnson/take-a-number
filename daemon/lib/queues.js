@@ -43,6 +43,12 @@ export class TanError extends Error {
   }
 }
 
+/** `qwen-*` -> /^qwen-.*$/ ; every other character is literal. */
+function wildcardToRegExp(pattern) {
+  const body = pattern.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*');
+  return new RegExp(`^${body}$`);
+}
+
 export class Queues {
   /**
    * @param {object} options
@@ -64,7 +70,8 @@ export class Queues {
     this.identities = new Map(); // identityId -> {harness, instance, pid, host, user, capability, connectedAt}
     this.claims = new Map(); // claimToken -> {leaseId, instance, model, expiresAt}; dynamic-client one-time grants
     this.grantTtlMs = GRANT_TTL_MS;
-    this.modelQueue = new Map();
+    this.modelQueue = new Map(); // model name (exact, or a `*` pattern) -> queue id
+    this.modelPatterns = []; // [{ re, queue }] for the `*` entries of modelQueue, in config order
     this.configure(queues ?? []);
   }
 
@@ -89,7 +96,10 @@ export class Queues {
       };
       bucket.limit = limit;
       next.set(entry.id, bucket);
-      for (const model of entry.models ?? []) modelQueue.set(model, entry.id);
+      // An entry that omits `models` is a limits-only update (the dashboard's Limits
+      // dialog sends just id + limit): keep what the queue already serves.
+      const models = entry.models ?? [...this.modelQueue.entries()].filter(([, queueId]) => queueId === entry.id).map(([model]) => model);
+      for (const model of models) modelQueue.set(model, entry.id);
     }
     for (const [id, bucket] of this.buckets) {
       if (!next.has(id)) {
@@ -102,6 +112,9 @@ export class Queues {
     }
     this.buckets = next;
     this.modelQueue = modelQueue;
+    this.modelPatterns = [...modelQueue.entries()]
+      .filter(([pattern]) => pattern.includes('*'))
+      .map(([pattern, queue]) => ({ re: wildcardToRegExp(pattern), queue }));
     this.onEvent('config', { queues: [...this.buckets.values()].map((b) => ({ id: b.id, limit: b.limit === Infinity ? null : b.limit, unlimited: b.limit === Infinity })) });
   }
 
@@ -145,8 +158,14 @@ export class Queues {
 
   /** Which queue a model belongs to, or null when unmapped. */
   queueFor(model, provider) {
-    if (typeof model === 'string' && this.modelQueue.has(model)) return this.modelQueue.get(model);
-    if (typeof provider === 'string' && this.modelQueue.has(provider)) return this.modelQueue.get(provider);
+    return this.#lookup(model) ?? this.#lookup(provider);
+  }
+
+  /** Exact name first, then the first `*` pattern (config order) that matches. */
+  #lookup(name) {
+    if (typeof name !== 'string' || name === '') return null;
+    if (this.modelQueue.has(name)) return this.modelQueue.get(name);
+    for (const { re, queue } of this.modelPatterns) if (re.test(name)) return queue;
     return null;
   }
 
@@ -674,7 +693,13 @@ export class Queues {
       waiters: this.waitersFor(identityId).length,
     }));
     identities.sort((a, b) => a.identity.localeCompare(b.identity));
-    return { asOf: now, totals: { active: totalActive, waiting: totalWaiting }, queues: providers, identities };
+    return {
+      asOf: now,
+      totals: { active: totalActive, waiting: totalWaiting },
+      settings: { unmapped: this.unmapped, queueLimit: this.queueLimit },
+      queues: providers,
+      identities,
+    };
   }
 
   #identityString(identityId) {

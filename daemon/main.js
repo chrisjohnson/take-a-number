@@ -15,6 +15,7 @@ import { Audit } from './lib/audit.js';
 import { EventFeed, handleConnection, connectEvents } from './lib/protocol.js';
 import { httpHandler } from './lib/http.js';
 import { createMetrics } from './lib/metrics.js';
+import { ConfigError, readConfigFile, serializeConfig } from './lib/config.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -31,15 +32,16 @@ const VERSION = (() => {
 
 function parseArgs(argv) {
   const args = {
-    sock: '/run/take-a-number/tan.sock',
-    tcp: '127.0.0.1:4100',
-    config: '/etc/take-a-number/config.json',
-    audit: '/var/lib/take-a-number/audit',
-    dashboard: join(__dirname, '..', 'dashboard'),
+    sock: process.env.TAN_SOCK || '/run/take-a-number/tan.sock',
+    tcp: process.env.TAN_TCP || '127.0.0.1:4100',
+    config: process.env.TAN_CONFIG || '/etc/take-a-number/config.json',
+    audit: process.env.TAN_AUDIT || '/var/lib/take-a-number/audit',
+    dashboard: process.env.TAN_DASHBOARD || join(__dirname, '..', 'dashboard'),
     authToken: process.env.TAN_AUTH_TOKEN ?? '',
     allowNonLoopback: process.env.TAN_ALLOW_NON_LOOPBACK === '1',
     version: false,
     help: false,
+    check: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -51,6 +53,7 @@ function parseArgs(argv) {
       case '--dashboard': args.dashboard = argv[++i]; break;
       case '--auth-token': args.authToken = argv[++i]; break;
       case '--allow-non-loopback': args.allowNonLoopback = true; break;
+      case '--check': args.check = true; break;
       case '--version': args.version = true; break;
       case '--help': args.help = true; break;
       default:
@@ -61,25 +64,38 @@ function parseArgs(argv) {
   return args;
 }
 
-const HELP = `take-a-number daemon
+const HELP = `take-a-number daemon ${VERSION}
 
-usage: node daemon/main.js [--sock PATH] [--tcp HOST:PORT] [--config PATH] [--audit DIR] [--dashboard DIR] [--auth-token TOKEN]
+usage: node daemon/main.js [options]
 
-  --sock PATH        UDS path (default /run/take-a-number/tan.sock)
-  --tcp HOST:PORT    TCP listen address (default 127.0.0.1:4100; loopback only)
-  --config PATH      queue config JSON (default /etc/take-a-number/config.json)
-  --audit DIR        audit JSONL directory (default /var/lib/take-a-number/audit)
-  --dashboard DIR    dashboard static files (default <repo>/dashboard)
-  --auth-token T     require ?token=T on the HTTP API (default: $TAN_AUTH_TOKEN,
-                     empty = open, for local development). The dashboard page
-                     itself stays open so its JS can read the token from the
-                     URL and carry it on every API call.
-  --allow-non-loopback  permit --tcp on a non-loopback address. Containerized
-                     deployments only: docker port publishing forwards to the
-                     container's bridge IP, which a loopback bind never sees.
-                     The isolation then comes from the host-side publish
-                     (127.0.0.1:HOSTPORT:4100) plus the container's own
-                     network namespace. Never use this for a native service.
+Every option can also be set with an environment variable; a flag wins over the
+variable, which wins over the default.
+
+  --sock PATH        UDS path                         $TAN_SOCK    (default /run/take-a-number/tan.sock)
+  --tcp HOST:PORT    TCP listen address; protocol,    $TAN_TCP     (default 127.0.0.1:4100)
+                     HTTP API and dashboard. Loopback only.
+  --config PATH      queue config JSON                $TAN_CONFIG  (default /etc/take-a-number/config.json)
+  --audit DIR        audit JSONL directory            $TAN_AUDIT   (default /var/lib/take-a-number/audit)
+  --dashboard DIR    dashboard static files           $TAN_DASHBOARD (default <repo>/dashboard)
+  --auth-token T     require ?token=T on the HTTP API $TAN_AUTH_TOKEN (default: empty = open).
+                     The dashboard page itself stays open so its JS can read the
+                     token from the URL and carry it on every API call.
+  --allow-non-loopback
+                     permit --tcp on a non-loopback   $TAN_ALLOW_NON_LOOPBACK=1
+                     address. Containerized deployments only: docker port publishing
+                     forwards to the container's bridge IP, which a loopback bind never
+                     sees. The isolation then comes from the host-side publish
+                     (127.0.0.1:HOSTPORT:4100). Never use this for a native service.
+  --check            validate the config file and exit (0 = ok)
+  --version          print the version
+  --help             this text
+
+Running as a regular user (no /run or /etc access):
+
+  TAN_SOCK=$XDG_RUNTIME_DIR/tan.sock TAN_CONFIG=./tan.config.json TAN_AUDIT=./audit \\
+    node daemon/main.js
+
+Config reference: docs/configuration.md
 `;
 
 const args = parseArgs(process.argv.slice(2));
@@ -95,31 +111,28 @@ if (args.version) {
 // --- config -----------------------------------------------------------------
 
 function loadConfig(path) {
-  if (!existsSync(path)) {
-    process.stderr.write(`take-a-number: no config at ${path}; starting with no queues (all calls unlimited)\n`);
-    return { queues: [], unmapped: 'unlimited', queueLimit: 1000 };
+  let loaded;
+  try {
+    loaded = readConfigFile(path);
+  } catch (error) {
+    if (error instanceof ConfigError) {
+      process.stderr.write(`take-a-number: invalid config: ${error.message}\n`);
+      process.exit(2);
+    }
+    throw error;
   }
-  const raw = JSON.parse(readFileSync(path, 'utf8'));
-  return {
-    queues: (raw.queues ?? []).map((entry) => ({ ...entry, limit: entry.unlimited === true ? Infinity : Number(entry.limit ?? 1) })),
-    unmapped: raw.unmapped === 'reject' ? 'reject' : 'unlimited',
-    queueLimit: Number.isInteger(raw.queueLimit) && raw.queueLimit >= 1 ? raw.queueLimit : 1000,
-  };
-}
-
-function serializeConfig(config) {
-  return JSON.stringify(
-    {
-      queues: config.queues.map((entry) => (entry.limit === Infinity ? { ...entry, limit: null, unlimited: true } : entry)),
-      unmapped: config.unmapped,
-      queueLimit: config.queueLimit,
-    },
-    null,
-    2,
-  ) + '\n';
+  if (!loaded.found) {
+    process.stderr.write(`take-a-number: no config at ${path}; starting with no queues (all calls unlimited)\n`);
+  }
+  for (const warning of loaded.warnings) process.stderr.write(`take-a-number: config warning: ${warning}\n`);
+  return loaded.config;
 }
 
 const config = loadConfig(args.config);
+if (args.check) {
+  process.stdout.write(`${args.config}: ok (${config.queues.length} queue${config.queues.length === 1 ? '' : 's'})\n`);
+  process.exit(0);
+}
 
 // --- core --------------------------------------------------------------------
 
@@ -163,10 +176,27 @@ const grantSweep = setInterval(() => {
 }, grantSweepMs);
 grantSweep.unref();
 
+// Live reconfiguration (dashboard "Limits", `set-limits`) is written back to the
+// config file so it survives a restart. Persistence is best-effort — the in-memory
+// change stands even when the file is read-only — but a failure is logged once per
+// attempt rather than swallowed silently.
 const persistConfig = () => {
-  const dir = dirname(args.config);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(args.config, serializeConfig({ queues: [...queues.buckets.values()].map((b) => ({ id: b.id, limit: b.limit, models: [...queues.modelQueue.entries()].filter(([, q]) => q === b.id).map(([m]) => m) })), unmapped: queues.unmapped, queueLimit: queues.queueLimit }), 'utf8');
+  const snapshot = {
+    queues: [...queues.buckets.values()].map((bucket) => ({
+      id: bucket.id,
+      limit: bucket.limit,
+      models: [...queues.modelQueue.entries()].filter(([, queueId]) => queueId === bucket.id).map(([model]) => model),
+    })),
+    unmapped: queues.unmapped,
+    queueLimit: queues.queueLimit,
+  };
+  try {
+    mkdirSync(dirname(args.config), { recursive: true });
+    writeFileSync(args.config, serializeConfig(snapshot), 'utf8');
+  } catch (error) {
+    process.stderr.write(`take-a-number: could not persist config to ${args.config}: ${error.message} (change applies until restart)\n`);
+    throw error;
+  }
 };
 
 audit.record({ event: 'daemon_started', version: VERSION, pid: process.pid, queues: config.queues.map((q) => ({ id: q.id, limit: q.limit === Infinity ? null : q.limit, models: q.models ?? [] })) });

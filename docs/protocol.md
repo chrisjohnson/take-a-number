@@ -1,0 +1,68 @@
+# Protocol
+
+This is the wire contract between the daemon and its clients. Adding fields is
+backwards compatible; renaming or removing one is a breaking change (bump the major/minor
+version and say so in the release notes).
+
+Newline-delimited JSON over a Unix socket (preferred) or TCP (same protocol; the TCP
+port also serves HTTP, which the daemon tells apart by the first line of the connection).
+Every request carries a client-chosen `id`; the response echoes it.
+
+The first request on a connection must be `register`. **Identity lifetime is connection
+lifetime**: when a connection dies, its leases are released and its waiters cancelled,
+immediately. There are no TTL timers in the state machine, so a crashed process cannot
+hold a slot.
+
+| request         | response (when ok) |
+| --------------- | ------------------ |
+| `register`      | `{ identityId }`. First message on a connection; carries `harness`, `instance`, `pid`, `host`, `user`, `version` and `capability` (`static` default, or `dynamic`). |
+| `acquire`       | `{ status: 'granted', leaseId, queue, claimToken? }` · `{ status: 'queued', waiterId, queue, position }` · `{ status: 'unlimited' }` |
+| `wait`          | long-poll, ≤ 25 s: `{ status: 'granted', leaseId, queue, waitedMs, claimToken? }` · `{ status: 'still-queued', position }` · `{ status: 'cancelled' }` |
+| `release`       | `{ released }`. Idempotent: a second release is a no-op. An optional `reason` string is audited verbatim (default `released`; the proxy sends `watchdog` for a hung generation). |
+| `checkout`      | `{ leaseId, queue }` · `{ leaseId: null }`. Admit a request by `(model, instance[, token])`; used by the [proxy](proxy.md). |
+| `cancel`        | `{ cancelled }`. Cancels one waiter. |
+| `force-release` | `{ released }`. Operations: free a stuck lease. |
+| `status`        | full snapshot: `queues` (active leases, waiters, throughput), `identities`, `totals`, `settings`. |
+| `progress`      | `{ applied }`. Generation telemetry for a held lease: `{ leaseId, phase?: 'prefill', tokens?: n }`. Sent by the proxy as a response streams; not audited; harmless (`applied: false`) for an unknown or released lease. |
+| `events`        | the connection becomes an NDJSON status stream (150 ms coalesced, with keep-alives). |
+| `set-limits`    | reconfigure queues live (`queues`, `queueLimit`, `unmapped`) and persist to the config file. A queue entry without `models` keeps the models it already serves. |
+
+Responses are `{ id, ok: true, ...fields }`; errors are `{ id, ok: false, error: { code, message, details? } }`. Codes include
+`QUEUE_FULL`, `UNMAPPED_REJECTED`, `NO_SUCH_QUEUE`, `NO_SUCH_WAITER`, `BAD_REQUEST`,
+`BAD_CONFIG`.
+
+## Call metadata
+
+`acquire` carries metadata that is stored, echoed in `status` and written to the audit log
+**verbatim**; the daemon never interprets it:
+
+| field | notes |
+| --- | --- |
+| `model` | selects the queue |
+| `kind` | open string, e.g. `interactive-chat`, `set-title`, `compaction`, `subagent`, `judge`, `generate`, `image-gen`, `call` |
+| `description` | free text, clamped to 160 characters, e.g. `interactive-chat · turn 7 · "Fix the deploy script"` |
+| `session`, `sessionTitle`, `turn` | which conversation the call belongs to |
+| `modality` | `text` · `image` · `embedding` · `other` |
+| `meta` | free-form object |
+
+## Fail-open
+
+When the daemon is unreachable, `acquire` degrades to an un-gated pass-through after
+~300 ms instead of blocking (`{ leaseId: null }` from the client library). The queue is an
+optimisation, never a dependency for a model call.
+
+## HTTP API
+
+On the TCP port, with `?token=…` required when an auth token is set (the dashboard page,
+its static assets and `/metrics` stay open):
+
+| route | |
+| --- | --- |
+| `GET /` , `GET /static/*` | the dashboard |
+| `GET /metrics` | Prometheus text format, see [deployment](deployment.md#metrics) |
+| `GET /api/status` | the same snapshot as the `status` request |
+| `GET /api/events` | NDJSON stream of status frames |
+| `GET /api/audit?limit=N` | newest-first audit events |
+| `POST /api/cancel` `{ waiterId }` | cancel a waiter |
+| `POST /api/force-release` `{ leaseId }` | free a lease |
+| `POST /api/set-limits` | same body as the `set-limits` request |
