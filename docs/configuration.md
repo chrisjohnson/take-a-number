@@ -66,7 +66,8 @@ actually send (for LiteLLM that is the `model_name`, not the underlying provider
 | `--config PATH` | `TAN_CONFIG` | `/etc/take-a-number/config.json` | the [queue config](#queue-config-file) |
 | `--audit DIR` | `TAN_AUDIT` | `/var/lib/take-a-number/audit` | daily JSONL audit files, 14-day retention |
 | `--dashboard DIR` | `TAN_DASHBOARD` | `<repo>/dashboard` | static dashboard files |
-| `--auth-token T` | `TAN_AUTH_TOKEN` | *(empty: open)* | require `?token=T` on `/api/*` |
+| `--auth-token T` | `TAN_AUTH_TOKEN` | *(empty: open)* | require the token on `/api/*` (as `?token=` or `Authorization: Bearer`) |
+| `--max-http-sessions N` | `TAN_MAX_HTTP_SESSIONS` | `128` | live HTTP lease sessions before `/api/lease/open` answers 429; `0` = no bound |
 | `--allow-non-loopback` | `TAN_ALLOW_NON_LOOPBACK=1` | off | permit a non-loopback `--tcp`; containers only |
 | `--check` | | | validate the config and exit |
 | `--version` / `--help` | | | |
@@ -75,6 +76,10 @@ The daemon refuses to bind TCP anywhere but loopback unless `--allow-non-loopbac
 given. That is deliberate: there is no authentication on the protocol, so the security
 model is "only local processes can reach it". See [deployment](deployment.md) for exposing
 the dashboard safely.
+
+**If the HTTP port is reachable from beyond loopback, set `--auth-token`.** It is the only
+thing between a caller and your queue: the [lease API](network.md) takes numbers, the
+dashboard's write routes change limits.
 
 ## Proxy
 

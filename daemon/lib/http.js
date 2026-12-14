@@ -38,6 +38,12 @@ const LEASE_VERBS = new Set(['open', 'acquire', 'wait', 'release', 'cancel', 'cl
 // A lease `wait` long-polls for at most this long, exactly like the socket request.
 const LEASE_WAIT_MAX_MS = 25000;
 
+// How many HTTP lease sessions may be live at once (0 = no bound). A socket
+// connection that dies is noticed instantly; a session is only retired by its idle
+// bound, so an unbounded `open` would let a caller (or a bug) accumulate identity
+// records faster than the sweep clears them.
+const DEFAULT_MAX_HTTP_SESSIONS = 128;
+
 // TanError code -> HTTP status. A client needs to tell "the queue refused me"
 // (a real answer it can surface) from "the daemon is not there" (fail open).
 const LEASE_STATUS = {
@@ -49,6 +55,7 @@ const LEASE_STATUS = {
   NO_SUCH_ROUTE: 404,
   NO_SUCH_IDENTITY: 410,
   QUEUE_FULL: 429,
+  TOO_MANY_SESSIONS: 429,
 };
 
 const STATUS_TEXT = {
@@ -63,7 +70,7 @@ const STATUS_TEXT = {
 
 const statusLine = (code) => `${code} ${STATUS_TEXT[code] ?? 'Error'}`;
 
-export function httpHandler({ queues, audit, feed, version, uptimeMs, persistConfig, dashboard, authToken = '', metrics = null }) {
+export function httpHandler({ queues, audit, feed, version, uptimeMs, persistConfig, dashboard, authToken = '', metrics = null, maxHttpSessions = DEFAULT_MAX_HTTP_SESSIONS }) {
   function readBody(rawHead, maxBytes = 64 * 1024) {
     const head = Buffer.isBuffer(rawHead) ? rawHead.toString('utf8') : rawHead;
     const headerEnd = head.indexOf('\r\n\r\n');
@@ -106,9 +113,13 @@ export function httpHandler({ queues, audit, feed, version, uptimeMs, persistCon
 
   // A network client presents the token in a header so it stays out of access
   // logs; the dashboard keeps using ?token= because a page cannot read its own
-  // request headers.
+  // request headers. Only the header block is scanned: a request body that
+  // contains an `Authorization:` line (a forwarded request, a pasted transcript)
+  // is data, not this request's credentials.
   function bearerFrom(head) {
-    const text = Buffer.isBuffer(head) ? head.toString('utf8') : String(head ?? '');
+    const raw = Buffer.isBuffer(head) ? head.toString('utf8') : String(head ?? '');
+    const headerEnd = raw.search(/\r?\n\r?\n/);
+    const text = headerEnd === -1 ? raw : raw.slice(0, headerEnd);
     const match = /^authorization:[ \t]*bearer[ \t]+(\S+?)[ \t]*$/im.exec(text);
     return match ? match[1] : '';
   }
@@ -188,6 +199,13 @@ export function httpHandler({ queues, audit, feed, version, uptimeMs, persistCon
       case 'open': {
         const info = identityInfoFrom(payload);
         if (info === null) throw new TanError('BAD_REQUEST', 'open needs a harness');
+        if (maxHttpSessions > 0 && queues.httpSessionCount() >= maxHttpSessions) {
+          // A refusal, not an outage: the daemon is there and answering, it is just
+          // not taking more sessions. TanHttpClient still backs off on it (see its
+          // #request), so a capped caller passes through for a while rather than
+          // hammering `open`.
+          throw new TanError('TOO_MANY_SESSIONS', `this daemon serves at most ${maxHttpSessions} concurrent HTTP lease sessions`);
+        }
         const identityId = randomUUID();
         queues.registerIdentity(identityId, { ...info, transport: 'http', lastSeenAt: queues.now() });
         return respond({ identityId });

@@ -570,7 +570,14 @@ export class TanHttpClient {
       const code = typeof data?.error?.code === 'string' ? data.error.code : null;
       // A body carrying a take-a-number error code is an answer from the queue;
       // anything else at this status (a proxy's 404, a login page's 401) is an outage.
-      if (code !== null) throw new TanError(code, message);
+      if (code !== null) {
+        const answer = new TanError(code, message);
+        // A daemon at its session cap is a busy daemon, and the difference matters
+        // to a fail-open caller: back off exactly as for an outage, so a capped
+        // client passes its calls through for a while instead of hammering `open`.
+        if (code === 'TOO_MANY_SESSIONS') answer.outage = true;
+        throw answer;
+      }
       if (response.status === 401 || response.status === 403 || response.status === 404 || response.status === 405 || response.status >= 500) {
         throw tanOutage(message);
       }

@@ -74,19 +74,21 @@ export TAN_HTTP=https://take-a-number.example.net
 export TAN_AUTH_TOKEN=…
 ```
 
-Two things to know before you do it:
+Three things to know before you do it:
 
+- **Set `TAN_AUTH_TOKEN`.** Whenever the HTTP port is reachable from beyond loopback, the
+  token is not optional: it is the only thing between a caller and your queue.
 - **The token is the whole authentication.** Whoever holds it may take leases, wait in your
   queue and cancel their own waiters, exactly as any local process may today. It is a shared
   secret, not a per-user credential; per-`harness` tokens are not a thing yet.
 - **A remote session has no connection to die.** Its leases are freed by the grant TTL (a
   granted slot nobody claims, 30 s) and by the idle session sweep (2 minutes quiet, and only
-  once it holds nothing), not by a socket close. See
-  [session lifetime](network.md#session-lifetime).
+  once it holds nothing), not by a socket close, and at most `--max-http-sessions` (default
+  128) may be live at once. See [session lifetime](network.md#session-lifetime).
 
-Set the token when the port leaves the machine. Leaving it unset publishes the lease API to
-whatever can reach the port, which is the same trust the dashboard's write buttons already
-have — fine inside a network you own, not fine on the internet.
+With no token the lease API is open to whatever can reach the port — the same trust the
+dashboard's write buttons already have. That is a loopback or own-your-network posture, not
+a published one.
 
 ## Metrics
 

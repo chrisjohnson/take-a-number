@@ -76,8 +76,10 @@ its static assets and `/metrics` stay open):
 client that has no route to the socket — a container, another machine. Each takes a JSON
 body with the protocol request's fields and answers with its response fields, unwrapped
 (the `{ id, ok }` envelope is a framing detail of NDJSON); a refusal is a 4xx carrying
-`{ error: { code, message } }` with the same code the socket would have used. `checkout` is
-not among them: claiming a lease stays the admission proxy's job.
+`{ error: { code, message } }` with the same code the socket would have used
+(`QUEUE_FULL`/`TOO_MANY_SESSIONS` → 429, `UNMAPPED_REJECTED` → 403, `NO_SUCH_WAITER` → 404,
+a session that is gone → 410). `open` is bounded by the daemon's `--max-http-sessions`.
+`checkout` is not among them: claiming a lease stays the admission proxy's job.
 
 The token is also accepted as `Authorization: Bearer <token>`, which is how a network
 client should send it. See [network.md](network.md) for the design and the session

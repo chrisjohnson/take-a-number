@@ -159,10 +159,11 @@ export TAN_AUTH_TOKEN=…   # sent as Authorization: Bearer …
 ```
 
 Fail-open is what makes this safe to turn on: a network hiccup, a wrong token, a daemon
-behind a dead gateway or one too old to know these routes costs the *attribution* only. The
-call goes out unattributed and the proxy still queues it on the hard path. The HTTP client
-never blocks a call waiting for a queue it cannot reach — it opens with a 1.5 s ceiling,
-gives each lease call 5 s, and after any failure stops probing for 30 s.
+behind a dead gateway, one too old to know these routes, or one already at its
+`--max-http-sessions` cap costs the *attribution* only. The call goes out unattributed and
+the proxy still queues it on the hard path. The HTTP client never blocks a call waiting for
+a queue it cannot reach — it opens with a 1.5 s ceiling, gives each lease call 5 s, and after
+any failure stops probing for 30 s.
 
 A session that goes quiet is retired by the daemon after two minutes; the next call re-opens
 one transparently, so a long-lived opencode process keeps its cards without keeping

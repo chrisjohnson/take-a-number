@@ -466,3 +466,14 @@ test('a reaped session frees the queue for the next caller', () => {
   const next = queues.acquire({ identityId: 'fresh', model: 'small-dense' });
   assert.equal(next.status, 'granted');
 });
+
+test('httpSessionCount counts only the sessions opened over HTTP', () => {
+  const { queues } = make();
+  assert.equal(queues.httpSessionCount(), 0);
+  queues.registerIdentity('sock', { harness: 'dsh', instance: 'web' });
+  http(queues, 'h1');
+  http(queues, 'h2');
+  assert.equal(queues.httpSessionCount(), 2);
+  queues.identityDown('h1');
+  assert.equal(queues.httpSessionCount(), 1);
+});

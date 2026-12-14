@@ -7,7 +7,8 @@
 
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:net';
+import { createServer, connect as netConnect } from 'node:net';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,7 +26,7 @@ const sockPath = join(dir, 'tan.sock');
 
 const servers = [];
 
-function makeServer(authToken) {
+function makeServer(authToken, maxHttpSessions) {
   const queues = new Queues({
     queues: [{ id: 'gpu-a', limit: 1, models: ['small-dense'] }],
     unmapped: 'unlimited',
@@ -43,13 +44,15 @@ function makeServer(authToken) {
     persistConfig: () => {},
     dashboard: join(import.meta.dirname, '..', 'dashboard'),
     authToken,
+    ...(maxHttpSessions === undefined ? {} : { maxHttpSessions }),
   });
   const server = createServer((socket) => {
     socket.once('data', (chunk) => handle(socket, chunk.toString('utf8').split('\r\n')[0], chunk));
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => {
     servers.push(server);
-    resolve({ server, queues, base: `http://127.0.0.1:${server.address().port}` });
+    const port = server.address().port;
+    resolve({ server, queues, port, base: `http://127.0.0.1:${port}` });
   }));
 }
 
@@ -435,4 +438,113 @@ test('a socket holder and an HTTP waiter share one FIFO, and the socket close fr
     holder.close();
     await waiter.close();
   }
+});
+
+// ------------------------------------------------------- what the token is not
+
+/** Send raw bytes and read the whole response (the daemon always closes). */
+function rawRequest(port, text) {
+  return new Promise((resolve, reject) => {
+    const socket = netConnect(port, '127.0.0.1', () => socket.write(text));
+    let data = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => { data += chunk; });
+    socket.on('close', () => resolve(data));
+    socket.on('error', reject);
+  });
+}
+
+test('an Authorization line inside the request body is not this request’s credential', async () => {
+  // The header block ends at the first blank line; anything after it is payload.
+  // A body that carries a valid-looking bearer line (a forwarded request, a
+  // pasted transcript) must not authorise itself.
+  const smuggled = `authorization: Bearer ${TOKEN}\n{}`;
+  const request = [
+    'POST /api/lease/open HTTP/1.1',
+    `Host: 127.0.0.1:${guarded.port}`,
+    'Content-Type: application/json',
+    `Content-Length: ${Buffer.byteLength(smuggled)}`,
+    '',
+    smuggled,
+  ].join('\r\n');
+  const response = await rawRequest(guarded.port, request);
+  assert.match(response, /^HTTP\/1\.1 401/, 'the token must come from the headers, not the body');
+  // Same bytes with the header where it belongs: authorised (and then refused for
+  // the malformed body, which proves it got past auth).
+  const honest = [
+    'POST /api/lease/open HTTP/1.1',
+    `Host: 127.0.0.1:${guarded.port}`,
+    `Authorization: Bearer ${TOKEN}`,
+    'Content-Type: application/json',
+    `Content-Length: ${Buffer.byteLength(smuggled)}`,
+    '',
+    smuggled,
+  ].join('\r\n');
+  assert.match(await rawRequest(guarded.port, honest), /^HTTP\/1\.1 400/);
+});
+
+// ------------------------------------------------------------ the session bound
+
+test('open is bounded: past the cap the daemon answers 429 TOO_MANY_SESSIONS', async () => {
+  const capped = await makeServer('', 2);
+  assert.equal((await rawLease(capped, 'open', { harness: 't' })).status, 200);
+  assert.equal((await rawLease(capped, 'open', { harness: 't' })).status, 200);
+  const third = await rawLease(capped, 'open', { harness: 't' });
+  assert.equal(third.status, 429);
+  assert.equal((await third.json()).error.code, 'TOO_MANY_SESSIONS');
+  assert.equal(capped.queues.httpSessionCount(), 2, 'the refusal opened nothing');
+  // Closing a session frees its slot for the next caller.
+  const sessions = [...capped.queues.identities.keys()];
+  await rawLease(capped, 'close', { identityId: sessions[0] });
+  assert.equal((await rawLease(capped, 'open', { harness: 't' })).status, 200);
+});
+
+test('a capped daemon makes the client back off, not throw or hammer', async () => {
+  const capped = await makeServer('', 1);
+  const first = client(capped, { instance: 'first' });
+  await first.connect();
+  assert.equal(first.degraded, false);
+  const second = client(capped, { instance: 'second' });
+  await second.connect();
+  assert.equal(second.degraded, true, 'a full session table is a reason to wait, not to fail');
+  assert.equal((await second.acquire({ model: 'small-dense' })).status, 'degraded');
+  // While inside the window it does not even reach the daemon.
+  const before = capped.queues.httpSessionCount();
+  assert.equal((await second.acquire({ model: 'small-dense' })).status, 'degraded');
+  assert.equal(capped.queues.httpSessionCount(), before);
+  await first.close();
+  await second.close();
+});
+
+test('maxHttpSessions 0 means no bound', async () => {
+  const unbounded = await makeServer('', 0);
+  for (let i = 0; i < 5; i += 1) assert.equal((await rawLease(unbounded, 'open', { harness: 't' })).status, 200);
+  assert.equal(unbounded.queues.httpSessionCount(), 5);
+});
+
+// ------------------------------------------------------------- the flag itself
+
+test('--max-http-sessions is wired through the entrypoint and validated', () => {
+  const main = new URL('../daemon/main.js', import.meta.url).pathname;
+  const config = new URL('../examples/config.json', import.meta.url).pathname;
+  const run = (args, env = {}) => {
+    try {
+      const stdout = execFileSync(process.execPath, [main, '--config', config, '--check', ...args], { env: { ...process.env, ...env }, stdio: 'pipe', encoding: 'utf8' });
+      return { code: 0, stdout: String(stdout), stderr: '' };
+    } catch (error) {
+      return { code: error.status, stdout: String(error.stdout ?? ''), stderr: String(error.stderr ?? '') };
+    }
+  };
+  assert.equal(run([]).code, 0, 'the default is accepted');
+  assert.equal(run(['--max-http-sessions', '0']).code, 0, '0 (no bound) is accepted');
+  assert.equal(run(['--max-http-sessions', '64']).code, 0);
+  for (const bad of ['-1', 'abc', '2.5']) {
+    const res = run(['--max-http-sessions', bad]);
+    assert.equal(res.code, 2, `${bad} must be refused`);
+    assert.match(res.stderr, /max-http-sessions/);
+  }
+  assert.equal(run([], { TAN_MAX_HTTP_SESSIONS: '8' }).code, 0, 'the environment form works');
+  assert.equal(run([], { TAN_MAX_HTTP_SESSIONS: 'nope' }).code, 2);
+  assert.equal(run([], { TAN_MAX_HTTP_SESSIONS: '' }).code, 2, 'an empty value is not "no bound"');
+  assert.match(run(['--help']).stdout, /--max-http-sessions/, 'and it is documented in --help');
 });

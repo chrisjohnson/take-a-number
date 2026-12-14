@@ -157,6 +157,17 @@ export class Queues {
   }
 
   /**
+   * How many HTTP lease sessions are live. The daemon bounds this (`open` refuses
+   * beyond the cap) because an HTTP session, unlike a socket connection, is not
+   * retired by anything except its idle bound.
+   */
+  httpSessionCount() {
+    let count = 0;
+    for (const info of this.identities.values()) if (info.transport === 'http') count += 1;
+    return count;
+  }
+
+  /**
    * Refresh an HTTP lease session's idle clock (docs/network.md). Only identities
    * opened over HTTP have one: a socket identity's lifetime is its connection, so
    * this refuses to touch anything else and the state machine keeps no clock of

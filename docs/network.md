@@ -54,21 +54,25 @@ and it runs beside the daemon.
 
 ## Authentication
 
-The lease routes are guarded by the same token as the rest of `/api/*`: with
-`TAN_AUTH_TOKEN` set, a request must present it. A network caller should use the header, not
-the query string, because query strings end up in access logs:
+**Set `TAN_AUTH_TOKEN` whenever the HTTP port is reachable from anywhere but loopback.**
+The lease routes let a caller take a number, hold a slot in your queue and cancel its own
+waiters; the dashboard's write routes already let it change your limits. With the token set,
+every one of those routes requires it. A network caller should present it as a header, not a
+query string, because query strings end up in access logs:
 
 ```
 Authorization: Bearer <TAN_AUTH_TOKEN>
 ```
 
-`?token=…` still works (that is how the dashboard carries it), and a token compared with
-`timingSafeEqual` on either path.
+`?token=…` still works (that is how the dashboard carries it), and the comparison is
+`timingSafeEqual` on either path. The token is only as strong as whatever can read it: it is
+a shared secret, not a per-caller credential, so every holder is trusted the way every local
+process is trusted today. Per-caller credentials are on the [roadmap](roadmap.md).
 
-With no token configured the lease API is open, exactly like the dashboard's write routes
-already are: the security model is "whatever can reach the port may use the queue", and the
-boundary is the loopback bind or the gateway in front of it. On a network you do not own,
-set the token.
+With no token configured the lease API is open to whatever can reach the port. That is
+acceptable on loopback, and on a network segment you own and would already let drive the
+dashboard — but it is not a posture to publish, so an unauthenticated daemon keeps the
+loopback bind and stops there.
 
 ## Session lifetime
 
@@ -87,6 +91,15 @@ quiet for two minutes **and holds no lease**:
 Socket identities are never reaped — their lifetime is still their connection, and the
 state machine still has no timers of its own. The deadline lives in the daemon entrypoint,
 which is where the other clock already is.
+
+Because a session is retired by a deadline rather than by a closed connection, `open` is also
+**bounded**: at most `--max-http-sessions` (default 128, `0` disables the bound) may be live
+at once, and further calls are refused with `TOO_MANY_SESSIONS` / HTTP 429. That is the
+memory and queue-position bound for a daemon whose port is reachable by more than the
+machines you administer; raise it if you genuinely run more concurrent remote callers than
+that. A `TanHttpClient` treats the refusal as a back-off signal — it degrades for its retry
+window like any other outage — so a capped caller passes its calls through rather than
+hammering `open`.
 
 ## Fail-open
 
