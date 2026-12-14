@@ -104,6 +104,27 @@ tan status
 If the daemon is unreachable the client degrades to a pass-through after ~300 ms
 (`degradedAfterMs`); see the fail-open invariant in the [architecture notes](architecture.md).
 
+A caller that cannot reach the socket at all — a container, another machine — points at the
+daemon's HTTP port instead. Set `TAN_HTTP` to its base URL and `TanHttpClient` takes over
+(the opencode plugin switches to it on the same variable); with a token on the daemon, send
+it in `TAN_AUTH_TOKEN`:
+
+```sh
+export TAN_HTTP=https://take-a-number.example.net
+export TAN_AUTH_TOKEN=…            # only if the daemon sets one
+```
+
+| variable | default | |
+| --- | --- | --- |
+| `TAN_SOCK` | `/run/take-a-number/tan.sock` | daemon UDS |
+| `TAN_TCP` | `127.0.0.1:4100` | daemon TCP fallback |
+| `TAN_HTTP` | *(unset)* | daemon HTTP base URL; set it to queue over the network ([network.md](network.md)) |
+| `TAN_AUTH_TOKEN` | *(unset)* | the bearer token the daemon requires, if any |
+
+Nothing about the queue changes with the transport: a remote caller waits in the same FIFO,
+and a daemon it cannot reach still costs nothing — every failure degrades the call to
+pass-through rather than blocking it.
+
 ## Running as a regular user
 
 No root, no system directories:

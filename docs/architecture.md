@@ -21,11 +21,11 @@
 | `daemon/lib/protocol.js` | connection protocol, long-polls, the event feed |
 | `daemon/lib/config.js` | queue config parsing and validation |
 | `daemon/lib/throughput.js` | per-queue tokens/s, busy and prefill ring (500 ms buckets) |
-| `daemon/lib/http.js` | HTTP surface: dashboard, JSON API, optional token auth |
+| `daemon/lib/http.js` | HTTP surface: dashboard, JSON API, lease API, optional token auth |
 | `daemon/lib/metrics.js` | Prometheus exposition, rendered by hand |
 | `daemon/lib/audit.js` | append-only JSONL audit, 14-day retention |
-| `daemon/main.js` | entrypoint: UDS + TCP, routing by first line, lifecycle |
-| `client/index.mjs` | `TanClient` and `withLease` (zero dependencies) |
+| `daemon/main.js` | entrypoint: UDS + TCP, routing by first line, lifecycle, the sweeps |
+| `client/index.mjs` | `TanClient` (UDS/TCP), `TanHttpClient` (HTTP) and `withLease` (zero dependencies) |
 | `proxy/` | the admission proxy; `lib/admit.js` is its pure admission decision |
 | `plugins/opencode/` | an [opencode](https://opencode.ai) plugin that gates its calls |
 | `bin/tan` | CLI: `status`, `acquire`, `tail`, `force-release`, `version` |
@@ -38,7 +38,10 @@ These are what the test suite protects; changes should not weaken them.
 1. **Identity lifetime = connection lifetime.** Close ⇒ leases released, waiters cancelled.
    No TTL timers anywhere in the state machine, so a crashed process frees its slots without
    a clock. (The daemon runs one coarse sweep that frees *granted-but-never-claimed* slots,
-   outside the state machine.)
+   outside the state machine.) An HTTP lease session has no connection, so it is retired by
+   that same sweep once it has been quiet for two minutes *and* holds no lease — which is
+   what keeps the clock from ever cutting a live call short. Socket identities stay
+   connection-owned. See [network.md](network.md#session-lifetime).
 2. **Fail-open.** The client degrades to pass-through when the daemon is down (~300 ms).
    The queue is never a hard dependency for a model call.
 3. **Strict FIFO per queue.** No preemption, no priorities. Draining only promotes the head

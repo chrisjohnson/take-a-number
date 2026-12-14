@@ -166,12 +166,24 @@ queues.onEvent = (type, payload) => {
 // client that never sent its request, or a dynamic client whose claim token
 // lapsed), and drop lapsed claim tokens. The Queues class itself is timer-free;
 // this is the one daemon-side clock that drives the sweep.
+//
+// The same sweep retires HTTP lease sessions (docs/network.md): an HTTP caller
+// has no connection to close when it dies, so a session that has gone quiet and
+// holds nothing is torn down here the way a socket close would have torn it down.
+// Socket identities are never eligible, so identity lifetime is still connection
+// lifetime for everything that speaks the protocol.
 const grantSweepMs = 5000;
+const httpSessionIdleMs = 120000;
 const grantSweep = setInterval(() => {
   try {
     queues.sweepStaleGrants();
   } catch {
     // a sweep failure must never take the daemon down
+  }
+  try {
+    queues.reapIdleHttpSessions(httpSessionIdleMs);
+  } catch {
+    // ditto
   }
 }, grantSweepMs);
 grantSweep.unref();

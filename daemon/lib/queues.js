@@ -156,6 +156,44 @@ export class Queues {
     return { released, cancelled };
   }
 
+  /**
+   * Refresh an HTTP lease session's idle clock (docs/network.md). Only identities
+   * opened over HTTP have one: a socket identity's lifetime is its connection, so
+   * this refuses to touch anything else and the state machine keeps no clock of
+   * its own.
+   */
+  touchHttpIdentity(identityId, now = this.now()) {
+    const info = this.identities.get(identityId);
+    if (info === undefined || info.transport !== 'http') return false;
+    info.lastSeenAt = now;
+    return true;
+  }
+
+  /**
+   * Retire HTTP lease sessions that went quiet. A socket client that dies closes
+   * its connection and `identityDown` frees its work; an HTTP caller has no
+   * connection to close, so a session that stops calling would otherwise leave its
+   * waiters in the FIFO indefinitely. The daemon entrypoint calls this on its
+   * existing sweep — no timer lives here.
+   *
+   * A session that still holds a lease is skipped, which is what makes the deadline
+   * harmless: an unclaimed grant is freed by `sweepStaleGrants` first (30 s, well
+   * inside any idle bound), and a checked-out lease belongs to a request the
+   * admission proxy is still forwarding and releases itself.
+   */
+  reapIdleHttpSessions(maxIdleMs, now = this.now()) {
+    let reaped = 0;
+    for (const [identityId, info] of [...this.identities]) {
+      if (info.transport !== 'http') continue;
+      const lastSeen = info.lastSeenAt ?? info.connectedAt;
+      if (!(now - lastSeen > maxIdleMs)) continue;
+      if ([...this.leases.values()].some((lease) => lease.identityId === identityId)) continue;
+      this.identityDown(identityId);
+      reaped += 1;
+    }
+    return reaped;
+  }
+
   /** Which queue a model belongs to, or null when unmapped. */
   queueFor(model, provider) {
     return this.#lookup(model) ?? this.#lookup(provider);

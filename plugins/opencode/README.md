@@ -117,12 +117,56 @@ Options (all optional):
 | `queues` | `[]` | mirror of the daemon's model→queue map; models absent here pass through with no daemon round-trip. A stale view degrades to pass-through, never to a brick. |
 | `sock` | `$TAN_SOCK`, else `/run/take-a-number/tan.sock` | daemon UDS |
 | `tcp` | `$TAN_TCP`, else `127.0.0.1:4100` | daemon TCP fallback |
+| `http` | `$TAN_HTTP` | daemon HTTP base URL — set it to reach a daemon the socket cannot (see below) |
+| `token` | `$TAN_AUTH_TOKEN` | bearer token, if the daemon requires one |
 | `acquireTimeoutMs` | `600000` | bounded wait for a grant while queued |
 | `metaTimeoutMs` | `250` | hard ceiling on the session title/turn lookup before a call is gated |
 
 The provider `baseURL` must point at the admission proxy (e.g.
 `http://127.0.0.1:4140/v1`), not the model server directly — the proxy is what claims and
 releases the lease.
+
+## Running opencode away from the daemon
+
+opencode inside a container, a pod or a VM has no route to the daemon's Unix socket and
+usually none to its TCP port either: the queue's protocol is newline-delimited JSON on a
+raw socket, and an HTTP gateway will not carry that. Set `http` (or `TAN_HTTP`) and the
+plugin takes its number from the daemon's HTTP [lease API](../../docs/network.md) instead:
+
+```jsonc
+{
+  "plugin": [
+    [
+      "github:you/take-a-number#v0.11.0",
+      {
+        "instance": "opencode",
+        "http": "https://take-a-number.example.net",
+        "queues": [{ "queue": "gpu-0", "models": ["llama-3.1-70b"] }]
+      }
+    ]
+  ]
+}
+```
+
+Nothing else changes. The lease is still a dynamic one, the hook still returns
+`x-tan-client` + `x-tan-claim`, and the proxy — which does sit beside the daemon — still
+claims and releases it. The card is named exactly as it is over the socket.
+
+The token goes in the environment, not in `opencode.json`:
+
+```sh
+export TAN_AUTH_TOKEN=…   # sent as Authorization: Bearer …
+```
+
+Fail-open is what makes this safe to turn on: a network hiccup, a wrong token, a daemon
+behind a dead gateway or one too old to know these routes costs the *attribution* only. The
+call goes out unattributed and the proxy still queues it on the hard path. The HTTP client
+never blocks a call waiting for a queue it cannot reach — it opens with a 1.5 s ceiling,
+gives each lease call 5 s, and after any failure stops probing for 30 s.
+
+A session that goes quiet is retired by the daemon after two minutes; the next call re-opens
+one transparently, so a long-lived opencode process keeps its cards without keeping
+anything open.
 
 ## Tests
 
@@ -135,4 +179,6 @@ description format to dsh's documented examples; `session-meta.test.js` drives t
 title/turn lookup against a fake SDK client (cache, cooldown, malformed answers,
 stalls and aborts); `integration.test.js` runs the gate against a real UDS daemon
 (acquire → token → proxy-style checkout → release, queueing behind a hold, grant-TTL
-sweep, and the dsh-style fields the daemon actually records).
+sweep, and the dsh-style fields the daemon actually records); `http.test.js` runs the same
+hook against a daemon reached over HTTP, with the proxy claiming the lease on the socket
+side, and pins the fail-open paths (unreachable daemon, rejected token).

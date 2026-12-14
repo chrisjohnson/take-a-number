@@ -2,7 +2,8 @@
 // and Bun. Connects over UDS (preferred) with TCP fallback, speaks the
 // newline-delimited JSON protocol, and is fail-open: when the daemon is down,
 // `acquire` degrades to an un-gated pass-through after ~300 ms instead of
-// blocking.
+// blocking. `TanHttpClient` at the bottom is the same lease surface over HTTP,
+// for a caller that cannot reach the socket at all (docs/network.md).
 
 import { connect as netConnect } from 'node:net';
 import { existsSync, readFileSync } from 'node:fs';
@@ -456,6 +457,224 @@ export class TanClient {
     if (this.eventSub !== null) this.eventSub.destroy();
     if (this.socket !== null) this.socket.end();
   }
+}
+
+/**
+ * The take-a-number client over HTTP, for a caller that cannot reach the daemon's
+ * socket: a container, a pod, another machine (docs/network.md). Same lease
+ * surface as `TanClient` — `connect`/`acquire`/`waitFor`/`release`/`cancel`/`close`
+ * — so `withLease` and the plugins drive either one.
+ *
+ * There is no connection to hold: `open` makes a session and every request
+ * refreshes it; the daemon retires a session that goes quiet. Every transport
+ * failure — refused, DNS, timeout, a rejected token, a daemon too old to know
+ * these routes — is treated exactly like a dead socket: the client degrades,
+ * answers `{ status: 'degraded' }` without touching the network for
+ * `retryAfterMs`, and the model call proceeds unattributed. The queue's own
+ * refusals (`QUEUE_FULL`, `UNMAPPED_REJECTED`) still throw, because those are
+ * answers rather than outages, and a caller must be able to tell them apart.
+ */
+export class TanHttpClient {
+  /**
+   * @param {object} opts
+   * @param {string} [opts.url] daemon base URL (default $TAN_HTTP)
+   * @param {string} [opts.token] bearer token (default $TAN_AUTH_TOKEN)
+   * @param {string} opts.harness 'dsh' | 'opencode' | …
+   * @param {string} [opts.instance]
+   * @param {string} [opts.user]
+   * @param {'static'|'dynamic'} [opts.capability]
+   * @param {number} [opts.openTimeoutMs] ceiling on opening a session: a daemon
+   *   that is not there must be noticed fast, before any model call waits on it
+   * @param {number} [opts.requestTimeoutMs] ceiling on one short lease call
+   * @param {number} [opts.waitSlackMs] added to a long-poll's own timeout
+   * @param {number} [opts.retryAfterMs] how long to stay degraded after an outage
+   * @param {typeof fetch} [opts.fetchImpl] injectable for tests
+   */
+  constructor({
+    url = process.env.TAN_HTTP || '',
+    token = process.env.TAN_AUTH_TOKEN || '',
+    harness,
+    instance = 'default',
+    user,
+    capability = 'static',
+    openTimeoutMs = 1500,
+    requestTimeoutMs = 5000,
+    waitSlackMs = 5000,
+    retryAfterMs = 30000,
+    fetchImpl,
+    now = Date.now,
+  } = {}) {
+    if (!harness) throw new TanError('BAD_CONFIG', 'TanHttpClient needs a harness');
+    this.baseUrl = String(url).replace(/\/+$/, '');
+    this.token = typeof token === 'string' ? token : '';
+    this.identity = { harness, instance, pid: process.pid, host: hostname(), user: user ?? deriveUser(userInfo), version: VERSION, capability: capability === 'dynamic' ? 'dynamic' : 'static' };
+    this.openTimeoutMs = openTimeoutMs;
+    this.requestTimeoutMs = requestTimeoutMs;
+    this.waitSlackMs = waitSlackMs;
+    this.retryAfterMs = retryAfterMs;
+    this.fetchImpl = fetchImpl ?? ((...args) => globalThis.fetch(...args));
+    this.now = now;
+    this.identityId = null;
+    this.degraded = false;
+    this.retryAt = 0;
+  }
+
+  get connected() {
+    return this.identityId !== null && !this.degraded;
+  }
+
+  /** Open the session. Never throws and never blocks for long: fail-open by design. */
+  async connect() {
+    try {
+      await this.#ensureSession();
+      this.degraded = false;
+    } catch (error) {
+      this.#noteOutage(error);
+    }
+  }
+
+  #request(route, body, timeoutMs) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    // unref: a model call must not be kept alive by a queue request that hung.
+    if (typeof timer.unref === 'function') timer.unref();
+    return (async () => {
+      let response;
+      try {
+        response = await this.fetchImpl(this.baseUrl + route, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json',
+            ...(this.token !== '' ? { authorization: `Bearer ${this.token}` } : {}),
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+      } catch (error) {
+        throw tanOutage(`POST ${route} unreachable: ${error?.name === 'AbortError' ? 'timed out' : String(error?.message ?? error)}`);
+      } finally {
+        clearTimeout(timer);
+      }
+      let data = null;
+      try {
+        data = await response.json();
+      } catch {
+        // Not JSON: a gateway's own error page, or a daemon that predates these routes.
+      }
+      if (response.ok) {
+        if (data === null || typeof data !== 'object') throw tanOutage(`POST ${route} returned no JSON object`);
+        return data;
+      }
+      const message = (typeof data?.error?.message === 'string' && data.error.message) || `POST ${route} failed with HTTP ${response.status}`;
+      const code = typeof data?.error?.code === 'string' ? data.error.code : null;
+      // A body carrying a take-a-number error code is an answer from the queue;
+      // anything else at this status (a proxy's 404, a login page's 401) is an outage.
+      if (code !== null) throw new TanError(code, message);
+      if (response.status === 401 || response.status === 403 || response.status === 404 || response.status === 405 || response.status >= 500) {
+        throw tanOutage(message);
+      }
+      throw new TanError(`HTTP_${response.status}`, message);
+    })();
+  }
+
+  async #ensureSession() {
+    if (this.baseUrl === '') throw tanOutage('no daemon URL configured (set TAN_HTTP)');
+    if (this.degraded && this.now() < this.retryAt) throw tanOutage('degraded: not probing the daemon yet');
+    if (this.identityId === null) {
+      const data = await this.#request('/api/lease/open', { ...this.identity }, this.openTimeoutMs);
+      this.identityId = typeof data.identityId === 'string' ? data.identityId : null;
+      if (this.identityId === null) throw tanOutage('the daemon opened no lease session');
+    }
+    return this.identityId;
+  }
+
+  async #attempt(route, body, timeoutMs) {
+    await this.#ensureSession();
+    const send = () => this.#request(route, { ...body, identityId: this.identityId }, timeoutMs);
+    try {
+      const data = await send();
+      this.degraded = false;
+      return data;
+    } catch (error) {
+      if (!(error instanceof TanError) || error.code !== 'NO_SUCH_IDENTITY') throw error;
+      // The daemon retired this session while the caller was idle, or restarted.
+      // Open a fresh one and replay once: a long-lived harness must not lose its
+      // card naming to a bookkeeping deadline.
+      this.identityId = null;
+      await this.#ensureSession();
+      const data = await send();
+      this.degraded = false;
+      return data;
+    }
+  }
+
+  #noteOutage(error) {
+    if (error?.outage !== true) return;
+    this.degraded = true;
+    this.retryAt = this.now() + this.retryAfterMs;
+  }
+
+  async #call(route, body, timeoutMs) {
+    try {
+      return await this.#attempt(route, body, timeoutMs);
+    } catch (error) {
+      this.#noteOutage(error);
+      throw error;
+    }
+  }
+
+  /**
+   * Gate one model call. Mirrors `TanClient.acquire`: an outage degrades to a
+   * pass-through, a queue refusal throws.
+   */
+  async acquire(fields = {}) {
+    try {
+      return await this.#call('/api/lease/acquire', { ...fields }, this.requestTimeoutMs);
+    } catch (error) {
+      if (error?.outage === true) return { status: 'degraded', leaseId: null, queue: fields.model ?? null };
+      throw error;
+    }
+  }
+
+  /** Long-poll one waiter. An outage answers `{ status: 'degraded' }`, like the socket client. */
+  async waitFor({ waiterId, timeoutMs = 25000 } = {}) {
+    try {
+      return await this.#call('/api/lease/wait', { waiterId, timeoutMs }, timeoutMs + this.waitSlackMs);
+    } catch (error) {
+      if (error?.outage === true) return { status: 'degraded' };
+      throw error;
+    }
+  }
+
+  release(leaseId, reason) {
+    if (leaseId === null || leaseId === undefined) return;
+    this.#call('/api/lease/release', { leaseId, ...(typeof reason === 'string' && reason !== '' ? { reason } : {}) }, this.requestTimeoutMs).catch(() => {});
+  }
+
+  cancel(waiterId) {
+    return this.#call('/api/lease/cancel', { waiterId }, this.requestTimeoutMs)
+      .then((res) => ({ cancelled: res?.cancelled === true }))
+      .catch(() => ({ cancelled: false }));
+  }
+
+  /** End the session now instead of letting the daemon's idle bound do it. */
+  async close() {
+    const identityId = this.identityId;
+    this.identityId = null;
+    if (identityId === null || this.baseUrl === '') return;
+    try {
+      await this.#request('/api/lease/close', { identityId }, this.requestTimeoutMs);
+    } catch {
+      // best effort — the daemon retires an idle session on its own
+    }
+  }
+}
+
+function tanOutage(message) {
+  const error = new TanError('UNREACHABLE', message);
+  error.outage = true;
+  return error;
 }
 
 /**

@@ -121,6 +121,41 @@ export function connectEvents(queues, feed, audit) {
   };
 }
 
+/**
+ * The identity a client claims for itself, normalised. Shared by the socket
+ * `register` and the HTTP lease `open` so both transports describe a caller with
+ * the same fields and a card reads the same whichever way it arrived. Returns
+ * null when there is no harness: the caller decides how to refuse.
+ */
+export function identityInfoFrom(msg) {
+  const { harness, instance, pid, host, user, version: clientVersion, capability } = msg ?? {};
+  if (typeof harness !== 'string' || harness === '') return null;
+  return {
+    harness,
+    instance: typeof instance === 'string' && instance !== '' ? instance : 'default',
+    pid: Number.isInteger(pid) ? pid : null,
+    host: typeof host === 'string' ? host : 'unknown',
+    user: typeof user === 'string' ? user : 'unknown',
+    version: typeof clientVersion === 'string' ? clientVersion : null,
+    // capability: 'dynamic' clients present a one-time claim token with their
+    // request; 'static' clients (the default) are admitted by identity alone,
+    // one request per grant. Unknown/absent is treated as static for
+    // backwards compatibility with clients that predate the field.
+    capability: capability === 'dynamic' ? 'dynamic' : 'static',
+  };
+}
+
+/** The acquire fields the daemon stores verbatim (metadata is never interpreted). */
+export const ACQUIRE_FIELDS = ['model', 'provider', 'kind', 'description', 'session', 'sessionTitle', 'turn', 'modality', 'meta'];
+
+export function pick(obj, keys) {
+  const out = {};
+  for (const key of keys) {
+    if (obj[key] !== undefined) out[key] = obj[key];
+  }
+  return out;
+}
+
 export function handleConnection(socket, deps, initialData) {
   const { queues, audit, feed, version, uptimeMs, persistConfig } = deps;
   let identityId = null;
@@ -197,18 +232,9 @@ export function handleConnection(socket, deps, initialData) {
       switch (type) {
         case 'register': {
           if (registered) return fail(id, 'ALREADY_REGISTERED', 'connection already registered');
-          const { harness, instance, pid, host, user, version: clientVersion, capability } = msg;
-          if (typeof harness !== 'string' || harness === '') return fail(id, 'BAD_REQUEST', 'register needs a harness');
+          const info = identityInfoFrom(msg);
+          if (info === null) return fail(id, 'BAD_REQUEST', 'register needs a harness');
           identityId = randomUUID();
-          const info = {
-            harness,
-            instance: typeof instance === 'string' && instance !== '' ? instance : 'default',
-            pid: Number.isInteger(pid) ? pid : null,
-            host: typeof host === 'string' ? host : 'unknown',
-            user: typeof user === 'string' ? user : 'unknown',
-            version: typeof clientVersion === 'string' ? clientVersion : null,
-            capability: capability === 'dynamic' ? 'dynamic' : 'static',
-          };
           queues.registerIdentity(identityId, info);
           registered = true;
           respond(id, true, { identityId });
@@ -216,7 +242,7 @@ export function handleConnection(socket, deps, initialData) {
         }
         case 'acquire': {
           if (!registered) return fail(id, 'NOT_REGISTERED', 'register first');
-          const result = queues.acquire({ identityId, ...pick(msg, ['model', 'provider', 'kind', 'description', 'session', 'sessionTitle', 'turn', 'modality', 'meta']) });
+          const result = queues.acquire({ identityId, ...pick(msg, ACQUIRE_FIELDS) });
           if (result.status === 'queued') {
             return respond(id, true, {
               status: 'queued',
@@ -384,12 +410,4 @@ export function handleConnection(socket, deps, initialData) {
   socket.on('error', cleanup);
 
   if (initialData !== undefined && initialData.length > 0) socket.emit('data', initialData);
-}
-
-function pick(obj, keys) {
-  const out = {};
-  for (const key of keys) {
-    if (obj[key] !== undefined) out[key] = obj[key];
-  }
-  return out;
 }

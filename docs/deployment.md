@@ -56,11 +56,37 @@ TAN_AUTH_TOKEN="$(openssl rand -hex 24)" node daemon/main.js
 # open http://host:4100/?token=...
 ```
 
-With a token set, every `/api/*` route requires `?token=…`; the dashboard page and
-`/metrics` stay open (the page needs to load before it can read the token from its URL, and
-a static Prometheus scraper has nowhere to put a query token). Use TLS at the reverse proxy
-so the token is not sent in clear text. For anything stronger, rely on the reverse proxy's
-own authentication.
+With a token set, every `/api/*` route requires it — as `?token=…` or as an
+`Authorization: Bearer …` header; the dashboard page and `/metrics` stay open (the page
+needs to load before it can read the token from its URL, and a static Prometheus scraper
+has nowhere to put a query token). Use TLS at the reverse proxy so the token is not sent in
+clear text. For anything stronger, rely on the reverse proxy's own authentication.
+
+## Letting a remote tool queue here
+
+The same published port carries the [lease API](network.md), so a tool that cannot reach the
+socket — a container, another box — takes its number over HTTPS with no extra listener,
+route or firewall rule:
+
+```sh
+# on the remote caller
+export TAN_HTTP=https://take-a-number.example.net
+export TAN_AUTH_TOKEN=…
+```
+
+Two things to know before you do it:
+
+- **The token is the whole authentication.** Whoever holds it may take leases, wait in your
+  queue and cancel their own waiters, exactly as any local process may today. It is a shared
+  secret, not a per-user credential; per-`harness` tokens are not a thing yet.
+- **A remote session has no connection to die.** Its leases are freed by the grant TTL (a
+  granted slot nobody claims, 30 s) and by the idle session sweep (2 minutes quiet, and only
+  once it holds nothing), not by a socket close. See
+  [session lifetime](network.md#session-lifetime).
+
+Set the token when the port leaves the machine. Leaving it unset publishes the lease API to
+whatever can reach the port, which is the same trust the dashboard's write buttons already
+have — fine inside a network you own, not fine on the internet.
 
 ## Metrics
 

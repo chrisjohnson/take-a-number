@@ -551,7 +551,10 @@
     section.hidden = list.length === 0;
     document.getElementById('mc-identities-count').textContent = list.length;
     document.getElementById('mc-identities').innerHTML = list.map(function (identity) {
-      return '<div class="mc-identity-row"><b>' + esc(identity.identity) + '</b>' +
+      // A lease session opened over HTTP (docs/network.md) has no pid that means
+      // anything here, so say where it came from instead of pretending it is local.
+      var via = identity.transport === 'http' ? ' · http' : '';
+      return '<div class="mc-identity-row"><b>' + esc(identity.identity) + esc(via) + '</b>' +
         '<span>' + esc(identity.harness) + ' · pid ' + esc(identity.pid) + ' · ' + esc(identity.host) + '</span>' +
         '<span class="mc-dim">' + identity.leases + ' lease' + (identity.leases === 1 ? '' : 's') + ' · ' + identity.waiters + ' waiting</span></div>';
     }).join('');

@@ -1,19 +1,25 @@
 // The daemon's HTTP surface: the dashboard (GET /, /static/*), Prometheus
-// metrics (GET /metrics) and the JSON API (GET /api/status, GET /api/audit,
+// metrics (GET /metrics), the JSON API (GET /api/status, GET /api/audit,
 // GET /api/events NDJSON, POST /api/cancel, POST /api/force-release,
-// POST /api/set-limits).
+// POST /api/set-limits) and the lease API (POST /api/lease/*), which lets a
+// caller that cannot reach the socket take a number over HTTP (docs/network.md).
 //
 // Optional token auth: when `authToken` is non-empty, every route except the
-// dashboard shell, its static assets and /metrics requires
-// `?token=<authToken>`. The shell stays open so the page's JS can read the
-// token from the URL and carry it on every API call; /metrics exposes nothing
+// dashboard shell, its static assets and /metrics requires the token, presented
+// as `?token=<authToken>` (how the dashboard carries it) or as an
+// `Authorization: Bearer <authToken>` header (how a network client should: query
+// strings end up in access logs). The shell stays open so the page's JS can read
+// the token from the URL and carry it on every API call; /metrics exposes nothing
 // the dashboard already shows and the port is loopback-only by invariant, so
 // a plain static Prometheus scraper (which has nowhere to put a query token)
 // can read it.
 
 import { readFileSync, existsSync } from 'node:fs';
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
+
+import { identityInfoFrom, pick, ACQUIRE_FIELDS } from './protocol.js';
+import { TanError } from './queues.js';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -23,6 +29,39 @@ const MIME = {
   '.png': 'image/png',
   '.ico': 'image/x-icon',
 };
+
+// The lease verbs a network client may call. Each mirrors one protocol request
+// and answers with the same fields; `checkout` is deliberately absent — claiming
+// a lease is the admission proxy's job, and it runs beside the daemon.
+const LEASE_VERBS = new Set(['open', 'acquire', 'wait', 'release', 'cancel', 'close']);
+
+// A lease `wait` long-polls for at most this long, exactly like the socket request.
+const LEASE_WAIT_MAX_MS = 25000;
+
+// TanError code -> HTTP status. A client needs to tell "the queue refused me"
+// (a real answer it can surface) from "the daemon is not there" (fail open).
+const LEASE_STATUS = {
+  BAD_REQUEST: 400,
+  METHOD_NOT_ALLOWED: 405,
+  UNMAPPED_REJECTED: 403,
+  NO_SUCH_WAITER: 404,
+  NO_SUCH_QUEUE: 404,
+  NO_SUCH_ROUTE: 404,
+  NO_SUCH_IDENTITY: 410,
+  QUEUE_FULL: 429,
+};
+
+const STATUS_TEXT = {
+  400: 'Bad Request',
+  403: 'Forbidden',
+  404: 'Not Found',
+  405: 'Method Not Allowed',
+  410: 'Gone',
+  429: 'Too Many Requests',
+  500: 'Internal Server Error',
+};
+
+const statusLine = (code) => `${code} ${STATUS_TEXT[code] ?? 'Error'}`;
 
 export function httpHandler({ queues, audit, feed, version, uptimeMs, persistConfig, dashboard, authToken = '', metrics = null }) {
   function readBody(rawHead, maxBytes = 64 * 1024) {
@@ -65,12 +104,134 @@ export function httpHandler({ queues, audit, feed, version, uptimeMs, persistCon
     socket.end(`${head}${body}`);
   }
 
-  const authorized = (url) => {
-    const presented = url.searchParams.get('token') ?? '';
+  // A network client presents the token in a header so it stays out of access
+  // logs; the dashboard keeps using ?token= because a page cannot read its own
+  // request headers.
+  function bearerFrom(head) {
+    const text = Buffer.isBuffer(head) ? head.toString('utf8') : String(head ?? '');
+    const match = /^authorization:[ \t]*bearer[ \t]+(\S+?)[ \t]*$/im.exec(text);
+    return match ? match[1] : '';
+  }
+
+  const authorized = (url, head) => {
+    const presented = url.searchParams.get('token') || bearerFrom(head);
     return presented !== ''
       && Buffer.byteLength(presented) === Buffer.byteLength(authToken)
       && timingSafeEqual(Buffer.from(presented), Buffer.from(authToken));
   };
+
+  // --- lease API (docs/network.md) -------------------------------------------
+  //
+  // The same requests the socket speaks, one JSON POST each, for a caller that
+  // has no socket: a container, a pod, another machine. A session is opened once
+  // (`open`) and refreshed by every call; the daemon's sweep retires one that goes
+  // quiet, which is as close as HTTP gets to "identity lifetime = connection
+  // lifetime". Whatever can present the token is trusted, exactly as whatever can
+  // reach the socket is trusted today.
+
+  function leaseFail(socket, error) {
+    const code = typeof error?.code === 'string' ? error.code : 'INTERNAL';
+    const message = String(error?.message ?? error);
+    const status = code === 'INTERNAL' ? 500 : (LEASE_STATUS[code] ?? 400);
+    return httpRespond(socket, statusLine(status), 'application/json', JSON.stringify({ error: { code, message } }));
+  }
+
+  /** The session a lease call runs in; a socket identity is not drivable over HTTP. */
+  function leaseSession(payload) {
+    const identityId = typeof payload.identityId === 'string' ? payload.identityId : '';
+    const info = identityId === '' ? undefined : queues.identities.get(identityId);
+    if (info === undefined || info.transport !== 'http') {
+      throw new TanError('NO_SUCH_IDENTITY', 'no such lease session; POST /api/lease/open first');
+    }
+    queues.touchHttpIdentity(identityId);
+    return identityId;
+  }
+
+  /**
+   * Long-poll one waiter inside a single request. The socket transport parks a
+   * pending wait on the connection; here the request *is* the wait, and it
+   * settles on a grant, on a cancellation, or when the window expires and the
+   * client is told where it still stands.
+   */
+  function leaseWait(waiterId, timeoutMs) {
+    return new Promise((resolve) => {
+      let timer = null;
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        resolve(value);
+      };
+      queues.attachWaiter(waiterId, {
+        onGranted: (result) => finish({ status: 'granted', leaseId: result.lease.id, queue: result.queue, waitedMs: result.waitedMs, claimToken: result.lease.claimToken ?? null }),
+        onRejected: () => finish({ status: 'cancelled' }),
+      });
+      if (settled) return; // attachWaiter drained the queue synchronously: already granted
+      timer = setTimeout(() => {
+        const queue = queues.snapshot().queues.find((q) => q.waiters.some((w) => w.waiterId === waiterId));
+        finish({
+          status: 'still-queued',
+          position: queue ? queue.waiters.find((w) => w.waiterId === waiterId).position : 0,
+          active: queue ? queue.used : 0,
+          limit: queue ? queue.limit : null,
+        });
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    });
+  }
+
+  async function handleLease(socket, verb, method, payload, respond) {
+    if (!LEASE_VERBS.has(verb)) throw new TanError('NO_SUCH_ROUTE', `unknown lease verb "${verb}"`);
+    if (method !== 'POST') throw new TanError('METHOD_NOT_ALLOWED', `lease ${verb} needs POST`);
+    switch (verb) {
+      case 'open': {
+        const info = identityInfoFrom(payload);
+        if (info === null) throw new TanError('BAD_REQUEST', 'open needs a harness');
+        const identityId = randomUUID();
+        queues.registerIdentity(identityId, { ...info, transport: 'http', lastSeenAt: queues.now() });
+        return respond({ identityId });
+      }
+      case 'acquire': {
+        const identityId = leaseSession(payload);
+        const result = queues.acquire({ identityId, ...pick(payload, ACQUIRE_FIELDS) });
+        if (result.status === 'queued') {
+          return respond({ status: 'queued', waiterId: result.waiter.id, queue: result.queue, position: result.position, active: result.active, limit: result.limit });
+        }
+        return respond({ status: result.status, leaseId: result.lease.id, queue: result.queue, claimToken: result.lease.claimToken ?? null });
+      }
+      case 'wait': {
+        leaseSession(payload);
+        const { waiterId, timeoutMs } = payload;
+        if (typeof waiterId !== 'string') throw new TanError('BAD_REQUEST', 'wait needs a waiterId');
+        if (queues.waiters.get(waiterId) === undefined) {
+          // The waiter may have been promoted while no poll was in flight.
+          const grant = queues.takeGrant(waiterId);
+          if (grant !== undefined) {
+            return respond({ status: 'granted', leaseId: grant.leaseId, queue: grant.queue, waitedMs: grant.waitedMs, claimToken: grant.claimToken ?? null });
+          }
+          throw new TanError('NO_SUCH_WAITER', `unknown waiter "${waiterId}"`);
+        }
+        const timeout = Math.min(Math.max(Number(timeoutMs) || LEASE_WAIT_MAX_MS, 1000), LEASE_WAIT_MAX_MS);
+        return respond(await leaseWait(waiterId, timeout));
+      }
+      case 'release': {
+        leaseSession(payload);
+        if (typeof payload.leaseId !== 'string') throw new TanError('BAD_REQUEST', 'release needs a leaseId');
+        const reason = typeof payload.reason === 'string' && payload.reason !== '' ? payload.reason : 'released';
+        return respond({ released: queues.release(payload.leaseId, reason) });
+      }
+      case 'cancel': {
+        leaseSession(payload);
+        if (typeof payload.waiterId !== 'string') throw new TanError('BAD_REQUEST', 'cancel needs a waiterId');
+        return respond({ cancelled: queues.cancel(payload.waiterId) });
+      }
+      default: { // close
+        const identityId = leaseSession(payload);
+        return respond({ closed: true, ...queues.identityDown(identityId) });
+      }
+    }
+  }
 
   async function handleHttp(socket, requestLine, initialData) {
     const [method, target] = requestLine.split(' ');
@@ -78,14 +239,42 @@ export function httpHandler({ queues, audit, feed, version, uptimeMs, persistCon
     const path = url.pathname;
     if (authToken !== '') {
       const open = method === 'GET' && (path === '/' || path === '/index.html' || path === '/metrics' || path.startsWith('/static/'));
-      if (!open && !authorized(url)) {
-        return httpRespond(socket, '401 Unauthorized', 'application/json', JSON.stringify({ error: 'missing or invalid ?token=' }));
+      if (!open && !authorized(url, initialData)) {
+        return httpRespond(socket, '401 Unauthorized', 'application/json', JSON.stringify({ error: 'missing or invalid token' }));
       }
     }
     if (method === 'OPTIONS') {
       return httpRespond(socket, '204 No Content', 'text/plain', '');
     }
     try {
+      if (path.startsWith('/api/lease/')) {
+        const verb = path.slice('/api/lease/'.length);
+        let payload;
+        try {
+          const body = await readBodyFrom(initialData, socket);
+          payload = body === '' ? {} : JSON.parse(body);
+        } catch (error) {
+          return leaseFail(socket, new TanError('BAD_REQUEST', `unreadable body: ${error?.message ?? error}`));
+        }
+        if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+          return leaseFail(socket, new TanError('BAD_REQUEST', 'body must be a JSON object'));
+        }
+        // A lease call answers with the protocol's fields, unwrapped; the socket
+        // transport's `{ id, ok }` envelope is a framing detail of NDJSON.
+        const respond = (fields) => {
+          try {
+            httpRespond(socket, '200 OK', 'application/json', JSON.stringify(fields));
+          } catch {
+            // the caller hung up mid-wait; the session's idle bound cleans up
+          }
+        };
+        try {
+          return await handleLease(socket, verb, method, payload, respond);
+        } catch (error) {
+          return leaseFail(socket, error);
+        }
+      }
+
       if (method === 'GET' && path === '/metrics') {
         if (metrics === null) return httpRespond(socket, '404 Not Found', 'application/json', JSON.stringify({ error: 'not found' }));
         return httpRespond(socket, '200 OK', 'text/plain; version=0.0.4; charset=utf-8', metrics.render());

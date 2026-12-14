@@ -15,8 +15,12 @@
 // fault → no headers → the call proceeds (the proxy still gates). The plugin
 // never releases a grant: 1.18.34 has no response hook, so release is
 // proxy-owned and the only leak path is bounded by the daemon's grant TTL.
+//
+// The daemon is reached over its socket by default; with `http` (or $TAN_HTTP)
+// configured it is reached over the network through the daemon's HTTP lease API
+// instead, which is what a container or a remote box has. Same gate either way.
 
-import { TanClient } from '../../client/index.mjs';
+import { TanClient, TanHttpClient } from '../../client/index.mjs';
 import { createGate } from './gate.mjs';
 import { createSessionMeta } from './session-meta.mjs';
 
@@ -27,17 +31,34 @@ function positiveOr(value, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+/** Option, then environment, then the empty string (meaning: not configured). */
+function configured(options, key, env) {
+  const fromOptions = options[key];
+  if (typeof fromOptions === 'string' && fromOptions !== '') return fromOptions;
+  return typeof process.env[env] === 'string' ? process.env[env] : '';
+}
+
 export const server = async (input, options = {}) => {
   if (options.enabled === false) return {};
   const instance = typeof options.instance === 'string' && options.instance !== '' ? options.instance : 'opencode';
-  const tan = new TanClient({
-    // undefined falls through to the client's own default: $TAN_SOCK / $TAN_TCP, then the built-ins
-    sock: typeof options.sock === 'string' && options.sock !== '' ? options.sock : undefined,
-    tcp: typeof options.tcp === 'string' && options.tcp !== '' ? options.tcp : undefined,
-    harness: 'opencode',
-    instance,
-    capability: 'dynamic',
-  });
+  const identity = { harness: 'opencode', instance, capability: 'dynamic' };
+  // Where opencode runs with no route to the daemon's socket — a container, a pod
+  // on another machine — point it at the daemon's HTTP port instead and the gate
+  // is unchanged: the lease, the claim token and the proxy-side release all work
+  // the same way (docs/network.md). Unset means the local socket, as always.
+  const http = configured(options, 'http', 'TAN_HTTP');
+  const tan = http === ''
+    ? new TanClient({
+      // undefined falls through to the client's own default: $TAN_SOCK / $TAN_TCP, then the built-ins
+      sock: typeof options.sock === 'string' && options.sock !== '' ? options.sock : undefined,
+      tcp: typeof options.tcp === 'string' && options.tcp !== '' ? options.tcp : undefined,
+      ...identity,
+    })
+    : new TanHttpClient({
+      url: http,
+      token: configured(options, 'token', 'TAN_AUTH_TOKEN'),
+      ...identity,
+    });
   await tan.connect();
   // One knob, two ceilings: the lookup bounds itself AND the gate abandons (and
   // aborts) it after the same time, so a configured ceiling is never silently
