@@ -39,6 +39,7 @@ function parseArgs(argv) {
     dashboard: process.env.TAN_DASHBOARD || join(__dirname, '..', 'dashboard'),
     authToken: process.env.TAN_AUTH_TOKEN ?? '',
     allowNonLoopback: process.env.TAN_ALLOW_NON_LOOPBACK === '1',
+    maxHttpSessions: process.env.TAN_MAX_HTTP_SESSIONS ?? '128',
     version: false,
     help: false,
     check: false,
@@ -52,6 +53,7 @@ function parseArgs(argv) {
       case '--audit': args.audit = argv[++i]; break;
       case '--dashboard': args.dashboard = argv[++i]; break;
       case '--auth-token': args.authToken = argv[++i]; break;
+      case '--max-http-sessions': args.maxHttpSessions = argv[++i]; break;
       case '--allow-non-loopback': args.allowNonLoopback = true; break;
       case '--check': args.check = true; break;
       case '--version': args.version = true; break;
@@ -80,6 +82,11 @@ variable, which wins over the default.
   --auth-token T     require ?token=T on the HTTP API $TAN_AUTH_TOKEN (default: empty = open).
                      The dashboard page itself stays open so its JS can read the
                      token from the URL and carry it on every API call.
+  --max-http-sessions N
+                     live HTTP lease sessions allowed before    $TAN_MAX_HTTP_SESSIONS
+                     /api/lease/open answers 429. 0 = no bound    (default 128)
+                     Only HTTP needs a bound: a socket connection that dies is
+                     noticed immediately, a session is retired by its idle bound.
   --allow-non-loopback
                      permit --tcp on a non-loopback   $TAN_ALLOW_NON_LOOPBACK=1
                      address. Containerized deployments only: docker port publishing
@@ -99,6 +106,13 @@ Config reference: docs/configuration.md
 `;
 
 const args = parseArgs(process.argv.slice(2));
+// Kept as text until validated: Number('') is 0, and 0 already means "no bound",
+// so an empty environment variable must not silently unbind the cap.
+if (!/^\d+$/.test(String(args.maxHttpSessions))) {
+  process.stderr.write(`take-a-number: --max-http-sessions / $TAN_MAX_HTTP_SESSIONS must be an integer >= 0 (0 = no bound), got ${JSON.stringify(args.maxHttpSessions)}\n`);
+  process.exit(2);
+}
+args.maxHttpSessions = Number(args.maxHttpSessions);
 if (args.help) {
   process.stdout.write(HELP);
   process.exit(0);
@@ -166,12 +180,24 @@ queues.onEvent = (type, payload) => {
 // client that never sent its request, or a dynamic client whose claim token
 // lapsed), and drop lapsed claim tokens. The Queues class itself is timer-free;
 // this is the one daemon-side clock that drives the sweep.
+//
+// The same sweep retires HTTP lease sessions (docs/network.md): an HTTP caller
+// has no connection to close when it dies, so a session that has gone quiet and
+// holds nothing is torn down here the way a socket close would have torn it down.
+// Socket identities are never eligible, so identity lifetime is still connection
+// lifetime for everything that speaks the protocol.
 const grantSweepMs = 5000;
+const httpSessionIdleMs = 120000;
 const grantSweep = setInterval(() => {
   try {
     queues.sweepStaleGrants();
   } catch {
     // a sweep failure must never take the daemon down
+  }
+  try {
+    queues.reapIdleHttpSessions(httpSessionIdleMs);
+  } catch {
+    // ditto
   }
 }, grantSweepMs);
 grantSweep.unref();
@@ -203,7 +229,7 @@ audit.record({ event: 'daemon_started', version: VERSION, pid: process.pid, queu
 
 // --- servers -----------------------------------------------------------------
 
-const handleHttp = httpHandler({ queues, audit, feed, version: VERSION, uptimeMs, persistConfig, dashboard: args.dashboard, authToken: args.authToken, metrics });
+const handleHttp = httpHandler({ queues, audit, feed, version: VERSION, uptimeMs, persistConfig, dashboard: args.dashboard, authToken: args.authToken, metrics, maxHttpSessions: args.maxHttpSessions });
 
 function routeConnection(socket, initialData) {
   const firstLine = initialData.toString('utf8').split('\r\n')[0].split('\n')[0];

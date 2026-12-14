@@ -133,6 +133,7 @@ wire contract for other languages is in [docs/protocol.md](docs/protocol.md).
 | --- | --- |
 | [Configuration](docs/configuration.md) | queue config file, every flag and `TAN_*` variable, running unprivileged |
 | [Admission proxy](docs/proxy.md) | making queueing mandatory in front of any OpenAI-compatible server |
+| [Over the network](docs/network.md) | letting a container or another machine take a number from this queue |
 | [Protocol](docs/protocol.md) | the wire contract and HTTP API, for writing your own client |
 | [Deployment](docs/deployment.md) | systemd, Docker, auth token, Prometheus metrics, audit log |
 | [Architecture](docs/architecture.md) | components, invariants, how the throughput graph works |
@@ -145,6 +146,11 @@ The daemon has no accounts: it binds **loopback only** and trusts local processe
 Unix socket is world-connectable by design). To reach the dashboard remotely, put a
 reverse proxy with TLS in front of it and set `TAN_AUTH_TOKEN`; see
 [deployment](docs/deployment.md#exposing-the-dashboard).
+
+That same published port also carries the [lease API](docs/network.md), so a tool in a
+container or on another machine can queue here over HTTPS — with the token as its only
+credential, trusted exactly as a local process is today. Per-caller credentials are on the
+[roadmap](docs/roadmap.md); until then, do not expose the port to a network you do not own.
 
 ## License
 

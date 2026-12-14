@@ -6,12 +6,15 @@ version and say so in the release notes).
 
 Newline-delimited JSON over a Unix socket (preferred) or TCP (same protocol; the TCP
 port also serves HTTP, which the daemon tells apart by the first line of the connection).
-Every request carries a client-chosen `id`; the response echoes it.
+Every request carries a client-chosen `id`; the response echoes it. A caller that can do
+neither — it is in a container, on another machine — speaks the same requests as JSON over
+HTTP instead; see [the lease routes](#lease-routes) and [network.md](network.md).
 
 The first request on a connection must be `register`. **Identity lifetime is connection
 lifetime**: when a connection dies, its leases are released and its waiters cancelled,
 immediately. There are no TTL timers in the state machine, so a crashed process cannot
-hold a slot.
+hold a slot. An HTTP lease session has no connection to close, so it carries an idle
+deadline instead, swept outside the state machine ([network.md](network.md#session-lifetime)).
 
 | request         | response (when ok) |
 | --------------- | ------------------ |
@@ -66,3 +69,19 @@ its static assets and `/metrics` stay open):
 | `POST /api/cancel` `{ waiterId }` | cancel a waiter |
 | `POST /api/force-release` `{ leaseId }` | free a lease |
 | `POST /api/set-limits` | same body as the `set-limits` request |
+
+### Lease routes
+
+`POST /api/lease/{open,acquire,wait,release,cancel,close}` carry the requests above to a
+client that has no route to the socket — a container, another machine. Each takes a JSON
+body with the protocol request's fields and answers with its response fields, unwrapped
+(the `{ id, ok }` envelope is a framing detail of NDJSON); a refusal is a 4xx carrying
+`{ error: { code, message } }` with the same code the socket would have used
+(`QUEUE_FULL`/`TOO_MANY_SESSIONS` → 429, `UNMAPPED_REJECTED` → 403, `NO_SUCH_WAITER` → 404,
+a session that is gone → 410). `open` is bounded by the daemon's `--max-http-sessions`.
+`checkout` is not among them: claiming a lease stays the admission proxy's job.
+
+The token is also accepted as `Authorization: Bearer <token>`, which is how a network
+client should send it. See [network.md](network.md) for the design and the session
+lifetime these routes need.
+

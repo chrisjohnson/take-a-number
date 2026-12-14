@@ -395,3 +395,85 @@ test('progress reports applied only when something changed', () => {
   assert.equal(queues.progress(lease.id, {}), false);
   assert.equal(queues.progress(lease.id, { tokens: 3 }), true);
 });
+
+// ------------------------------------------------- HTTP lease session lifetime
+//
+// An HTTP caller has no connection to close, so its session carries an idle bound
+// the daemon sweeps on (docs/network.md). These pin the two things that make that
+// safe: only http sessions are eligible, and a session that still owns a lease
+// never is.
+
+function http(queues, identityId, info = {}) {
+  queues.registerIdentity(identityId, { harness: 'test', instance: 'http', capability: 'dynamic', transport: 'http', ...info });
+  return identityId;
+}
+
+test('touchHttpIdentity refreshes an http session and refuses a socket one', () => {
+  const { queues } = make();
+  queues.registerIdentity('sock', { harness: 'test', instance: 'web' });
+  http(queues, 'h1');
+  assert.equal(queues.touchHttpIdentity('sock'), false, 'a socket identity has no idle clock');
+  assert.equal(queues.touchHttpIdentity('missing'), false);
+  assert.equal(queues.touchHttpIdentity('h1'), true);
+  assert.equal(queues.identities.get('h1').lastSeenAt, queues.now());
+});
+
+test('a quiet http session is retired and its waiter leaves the line', () => {
+  const { queues } = make();
+  const holder = http(queues, 'holder');
+  const gone = http(queues, 'gone');
+  queues.acquire({ identityId: holder, model: 'small-dense' });
+  const queued = queues.acquire({ identityId: gone, model: 'small-dense' });
+  assert.equal(queued.status, 'queued');
+  assert.equal(queues.reapIdleHttpSessions(120_000, queues.now() + 121_000), 1);
+  assert.equal(queues.identities.get('gone'), undefined);
+  assert.equal(queues.waiters.get(queued.waiter.id), undefined, 'a dead caller cannot hold a place in the FIFO');
+  assert.equal(queues.snapshot().queues.find((q) => q.id === 'gpu-a').waiters.length, 0);
+  // The live session is untouched.
+  assert.ok(queues.identities.get('holder'));
+});
+
+test('a session that still holds a lease is never reaped', () => {
+  const { queues } = make();
+  http(queues, 'busy');
+  const grant = queues.acquire({ identityId: 'busy', model: 'small-dense' });
+  assert.equal(grant.status, 'granted');
+  assert.equal(queues.reapIdleHttpSessions(1000, queues.now() + 60_000), 0, 'the grant TTL sweep owns an unclaimed lease, not this one');
+  assert.equal(queues.used('gpu-a'), 1);
+  // Once the lease is gone (claimed and released, or expired), the session goes too.
+  queues.release(grant.lease.id);
+  assert.equal(queues.reapIdleHttpSessions(1000, queues.now() + 60_000), 1);
+  assert.equal(queues.identities.get('busy'), undefined);
+});
+
+test('reaping never touches a socket identity, however old it looks', () => {
+  const { queues, events } = make();
+  queues.registerIdentity('sock', { harness: 'dsh', instance: 'web', connectedAt: 0 });
+  const grant = queues.acquire({ identityId: 'sock', model: 'small-dense' });
+  assert.equal(queues.reapIdleHttpSessions(1, queues.now() + 10_000_000), 0);
+  assert.ok(queues.identities.get('sock'), 'its lifetime is still its connection');
+  assert.equal(queues.used('gpu-a'), 1);
+  assert.equal(events.some((e) => e.type === 'identity_down'), false);
+  void grant;
+});
+
+test('a reaped session frees the queue for the next caller', () => {
+  const { queues } = make();
+  http(queues, 'dead');
+  const grant = queues.acquire({ identityId: 'dead', model: 'small-dense' });
+  queues.release(grant.lease.id);
+  queues.identityDown('dead');
+  const next = queues.acquire({ identityId: 'fresh', model: 'small-dense' });
+  assert.equal(next.status, 'granted');
+});
+
+test('httpSessionCount counts only the sessions opened over HTTP', () => {
+  const { queues } = make();
+  assert.equal(queues.httpSessionCount(), 0);
+  queues.registerIdentity('sock', { harness: 'dsh', instance: 'web' });
+  http(queues, 'h1');
+  http(queues, 'h2');
+  assert.equal(queues.httpSessionCount(), 2);
+  queues.identityDown('h1');
+  assert.equal(queues.httpSessionCount(), 1);
+});
