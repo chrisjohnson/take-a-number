@@ -253,10 +253,17 @@ if (host !== '127.0.0.1' && host !== 'localhost') {
   process.stderr.write('take-a-number: warning: TCP bound to non-loopback ' + host + ' (--allow-non-loopback)\n');
 }
 
+// A peer that resets its connection (a client closing with unread data, a pod killed mid-request) emits 'error' on the
+// socket. With no listener Node rethrows it and the whole daemon dies, taking every in-memory lease with it. The socket is
+// closed right after ('close' follows 'error'), which is all there is to do.
+const ignoreSocketError = (socket) => socket.on('error', () => {});
+
 const tcpServer = createServer((socket) => {
+  ignoreSocketError(socket);
   socket.once('data', (chunk) => routeConnection(socket, chunk));
 });
 const udsServer = createServer((socket) => {
+  ignoreSocketError(socket);
   socket.once('data', (chunk) => handleConnection(socket, { queues, audit, feed, version: VERSION, uptimeMs, persistConfig }, chunk));
 });
 
