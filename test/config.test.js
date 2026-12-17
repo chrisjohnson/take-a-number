@@ -139,3 +139,12 @@ test('a limits-only reconfigure keeps the models each queue already serves', () 
   assert.equal(queues.queueFor('m1'), null);
   assert.equal(queues.queueFor('only'), 'a');
 });
+
+test('a queue title is a display name: kept by a limits-only reconfigure, cleared by an empty one, echoed in the snapshot', () => {
+  const queues = new Queues({ queues: [{ id: 'a', limit: 1, models: ['m1'], title: 'a - default [X]' }] });
+  assert.equal(queues.snapshot().queues.find((p) => p.id === 'a').title, 'a - default [X]');
+  queues.configure([{ id: 'a', limit: 2 }]);
+  assert.equal(queues.snapshot().queues.find((p) => p.id === 'a').title, 'a - default [X]');
+  queues.configure([{ id: 'a', limit: 2, title: '' }]);
+  assert.equal(queues.snapshot().queues.find((p) => p.id === 'a').title, null);
+});

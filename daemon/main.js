@@ -211,6 +211,7 @@ const persistConfig = () => {
     queues: [...queues.buckets.values()].map((bucket) => ({
       id: bucket.id,
       limit: bucket.limit,
+      ...(bucket.title ? { title: bucket.title } : {}),
       models: [...queues.modelQueue.entries()].filter(([, queueId]) => queueId === bucket.id).map(([model]) => model),
     })),
     unmapped: queues.unmapped,

@@ -293,7 +293,7 @@
     var key = withData.map(function (item) { return item.queue.id + item.color; }).join('|');
     if (key !== heroView.legendKey) {
       heroView.legendKey = key;
-      heroView.host.querySelector('[data-tp="legend"]').innerHTML = legendHtml(withData.map(function (item) { return { name: item.queue.id, color: item.color }; }));
+      heroView.host.querySelector('[data-tp="legend"]').innerHTML = legendHtml(withData.map(function (item) { return { name: item.queue.title || item.queue.id, color: item.color }; }));
     }
   }
 
@@ -484,7 +484,7 @@
     var card = ensureQueueCard(queue, index);
     var demand = queue.active.length + queue.waiters.length;
     var pct = queue.unlimited ? 100 : Math.min(100, Math.round((demand / Math.max(1, queue.limit)) * 100));
-    card.el.querySelector('.mc-provider-name').textContent = queue.id;
+    card.el.querySelector('.mc-provider-name').textContent = queue.title || queue.id;
     card.el.querySelector('.mc-provider-sub').textContent = queue.unlimited
       ? 'unlimited concurrency · never queues'
       : queue.limit + ' concurrent model call' + (queue.limit === 1 ? '' : 's');
