@@ -28,6 +28,7 @@ A complete example is in [`examples/config.json`](../examples/config.json).
 | key | default | meaning |
 | --- | --- | --- |
 | `queues[].id` | *(required)* | queue name, shown on the dashboard and in metrics. Unique. |
+| `queues[].title` | *(the id)* | display name for the dashboard (the queue card and the throughput legend); metrics and the API still key on `id`. Optional, up to 120 characters. |
 | `queues[].limit` | `1` | concurrency: how many calls may hold a lease at once. Integer ≥ 1. Match it to what the hardware can really run in parallel (e.g. the server's number of parallel slots). |
 | `queues[].unlimited` | `false` | `true` (or `"limit": null`) removes the cap but keeps the queue on the dashboard — useful to *watch* a backend you do not want to throttle. |
 | `queues[].models` | `[]` | model names this queue serves. Exact names, or names with `*` wildcards (`qwen-*`, `*-mini`). Exact names win over patterns; among patterns the first one listed wins. A model may belong to only one queue. |

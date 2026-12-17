@@ -451,6 +451,7 @@ export function createSimulator(options = {}) {
       totalWaiting += waiters.length;
       return {
         id: queue.id,
+        title: null,
         limit: queue.limit === Infinity ? null : queue.limit,
         unlimited: queue.limit === Infinity,
         used: active.length,

@@ -95,6 +95,8 @@ export class Queues {
         throughput: new ThroughputRing(),
       };
       bucket.limit = limit;
+      // `title` is a display name only (the id stays the key). Omitted = keep the one the queue has; "" clears it.
+      if (entry.title !== undefined) bucket.title = typeof entry.title === 'string' && entry.title.trim() !== '' ? entry.title.trim().slice(0, 120) : undefined;
       next.set(entry.id, bucket);
       // An entry that omits `models` is a limits-only update (the dashboard's Limits
       // dialog sends just id + limit): keep what the queue already serves.
@@ -724,6 +726,7 @@ export class Queues {
       totalWaiting += waiters.length;
       providers.push({
         id: bucket.id,
+        title: bucket.title ?? null,
         limit: bucket.limit === Infinity ? null : bucket.limit,
         unlimited: bucket.limit === Infinity,
         used: active.length,

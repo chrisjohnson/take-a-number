@@ -19,7 +19,7 @@ import { readFileSync, existsSync } from 'node:fs';
 export const DEFAULT_CONFIG = Object.freeze({ queues: [], unmapped: 'unlimited', queueLimit: 1000 });
 
 const KNOWN_TOP_LEVEL = new Set(['queues', 'unmapped', 'queueLimit']);
-const KNOWN_QUEUE_KEYS = new Set(['id', 'limit', 'unlimited', 'models']);
+const KNOWN_QUEUE_KEYS = new Set(['id', 'limit', 'unlimited', 'models', 'title']);
 
 export class ConfigError extends Error {
   constructor(message) {
@@ -84,7 +84,9 @@ export function normalizeConfig(raw) {
       if (owner !== undefined && owner !== id) throw new ConfigError(`model "${model}" is listed under both "${owner}" and "${id}"`);
       modelOwner.set(model, id);
     }
-    return { id, limit, models: [...new Set(models)] };
+    if (entry.title !== undefined && typeof entry.title !== 'string') throw new ConfigError(`queue "${id}": "title" must be a string`);
+    const title = typeof entry.title === 'string' && entry.title.trim() !== '' ? entry.title.trim() : undefined;
+    return { id, limit, models: [...new Set(models)], ...(title !== undefined ? { title } : {}) };
   });
 
   let unmapped = 'unlimited';
