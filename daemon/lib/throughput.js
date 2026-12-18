@@ -14,6 +14,13 @@
 
 export const BUCKET_MS = 500;
 export const BUCKETS = 240; // 2 minutes of history at 500 ms
+// Requests whose own token series the ring keeps. A queue runs a handful of calls
+// at once, but an agent harness also fires short housekeeping calls, so a busy
+// two minutes holds dozens of requests. Each series is ~2 KB, and the wire only
+// carries the stretch of it that has tokens; this just bounds a pathological burst
+// (the series quiet the longest is dropped).
+export const MAX_REQUEST_SERIES = 64;
+const LABEL_MAX = 80;
 
 const round2 = (value) => Math.round(value * 100) / 100;
 
@@ -34,6 +41,10 @@ export class ThroughputRing {
     this.head = null; // absolute number of the open bucket
     this.lastAt = null; // last instant the ring was advanced to
     this.total = 0; // tokens ever recorded (resets on daemon restart)
+    // Per-request token series, for tokens reported with a request id: the same
+    // buckets as `tokens`, one array per request, so the chart can draw each
+    // concurrent request as its own line. `tokens` stays the sum of everything.
+    this.requests = new Map(); // id -> { tokens: number[size], last: bucketNo, label: string|null }
   }
 
   #slot(bucketNo) {
@@ -53,8 +64,11 @@ export class ThroughputRing {
       this.tokens[slot] = 0;
       this.busyMs[slot] = 0;
       this.prefillMs[slot] = 0;
+      for (const series of this.requests.values()) series.tokens[slot] = 0;
     }
     this.head = bucketNo;
+    // A series with nothing left in the window has nothing left to draw.
+    for (const [id, series] of this.requests) if (bucketNo - series.last >= this.size) this.requests.delete(id);
   }
 
   /**
@@ -86,12 +100,33 @@ export class ThroughputRing {
     this.lastAt = now;
   }
 
-  /** Record `count` generated tokens at `now` (call `advance` first). */
-  addTokens(now, count) {
+  /**
+   * Record `count` generated tokens at `now` (call `advance` first). With a
+   * `request` ({ id, label? }) the tokens are also kept on that request's own
+   * series; `label` is whatever a person would call it (stored once, clamped).
+   */
+  addTokens(now, count, request) {
     if (!(count > 0)) return;
-    this.#roll(Math.floor(now / this.bucketMs));
-    this.tokens[this.#slot(Math.floor(now / this.bucketMs))] += count;
+    const bucketNo = Math.floor(now / this.bucketMs);
+    this.#roll(bucketNo);
+    const slot = this.#slot(bucketNo);
+    this.tokens[slot] += count;
     this.total += count;
+    if (request === undefined || request === null || typeof request.id !== 'string' || request.id === '') return;
+    let series = this.requests.get(request.id);
+    if (series === undefined) {
+      while (this.requests.size >= MAX_REQUEST_SERIES) {
+        // drop the series that has been quiet the longest
+        let oldest = null;
+        for (const [id, candidate] of this.requests) if (oldest === null || candidate.last < oldest[1].last) oldest = [id, candidate];
+        this.requests.delete(oldest[0]);
+      }
+      const label = typeof request.label === 'string' && request.label.trim() !== '' ? request.label.trim().slice(0, LABEL_MAX) : null;
+      series = { tokens: new Array(this.size).fill(0), last: bucketNo, label };
+      this.requests.set(request.id, series);
+    }
+    series.tokens[slot] += count;
+    if (bucketNo > series.last) series.last = bucketNo;
   }
 
   /**
@@ -100,6 +135,9 @@ export class ThroughputRing {
    *  - tokens:  generated tokens in each bucket
    *  - busy:    fraction (0..1) of the bucket with at least one call running
    *  - prefill: average number of calls prefilling during the bucket
+   *  - requests: one { id, label, tokens, open } per request that produced tokens
+   *    in this window (same buckets as `tokens`, same unit), in first-seen order. The
+   *    open bucket's count rides in `open`, like the aggregate's.
    */
   snapshot(now, state) {
     this.advance(now, state);
@@ -116,6 +154,21 @@ export class ThroughputRing {
       prefill.push(round2(this.prefillMs[slot] / bm));
     }
     const openSlot = this.#slot(head);
+    const requests = [];
+    for (const [id, series] of this.requests) {
+      const own = [];
+      for (let i = this.buckets; i >= 1; i -= 1) own.push(series.tokens[this.#slot(head - i)]);
+      const open = series.tokens[openSlot];
+      const first = own.findIndex((n) => n > 0);
+      if (first === -1 && !(open > 0)) continue; // nothing left in the window
+      if (first === -1) {
+        requests.push({ id, label: series.label, from: 0, tokens: [], open });
+        continue;
+      }
+      let last = own.length - 1;
+      while (own[last] === 0) last -= 1;
+      requests.push({ id, label: series.label, from: first, tokens: own.slice(first, last + 1), open });
+    }
     return {
       bucketMs: bm,
       endAt: head * bm, // end of the newest complete bucket = start of the open one
@@ -124,6 +177,7 @@ export class ThroughputRing {
       prefill,
       open: { tokens: this.tokens[openSlot], elapsedMs: Math.max(0, now - head * bm) },
       total: this.total,
+      requests,
     };
   }
 }

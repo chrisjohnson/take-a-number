@@ -95,6 +95,29 @@ export function cleanTitle(value) {
   return cleaned;
 }
 
+/** How much of the user's own words stands in for a title that does not exist yet. */
+export const PROMPT_MAX = 80;
+
+/**
+ * The user's instruction as a stand-in title: whitespace collapsed to single
+ * spaces, control characters stripped, cut at a word boundary where there is one
+ * near the end, ellipsised. opencode names a session with a model call that runs
+ * alongside the first turn, so on that turn (and for any session that never gets
+ * a title) the instruction is the best name a card can have.
+ */
+export function promptSnippet(value, max = PROMPT_MAX) {
+  const flat = sanitizeText(typeof value === 'string' ? value.replace(/\s+/g, ' ') : value, 10_000);
+  if (flat === null) return null;
+  if (flat.length <= max) return flat;
+  const room = Math.max(1, max - 1);
+  let cut = flat.slice(0, room);
+  // do not cut a surrogate pair in half
+  if (/[\ud800-\udbff]$/.test(cut)) cut = cut.slice(0, -1);
+  const space = cut.lastIndexOf(' ');
+  if (space >= room * 0.6) cut = cut.slice(0, space);
+  return `${cut.trimEnd()}…`;
+}
+
 /**
  * Call kind, in dsh's vocabulary. `unknown` keeps the plugin's historical
  * `opencode` kind for a call whose session could not be read at all.

@@ -307,6 +307,64 @@ test('the plugin entry maps the opencode hook input onto dsh-style fields', { ti
   }
 });
 
+test('a model whose config key differs from its wire id is gated by the wire id (production: key `default`, id `mana-vault/default`)', { timeout: 10_000 }, async () => {
+  const hooks = await server(
+    { client: fakeSdk({ session: { id: 'ses_wire', title: 'Wire id' }, messages: [{ info: { role: 'user', id: 'msg_1' } }] }) },
+    { sock: sockPath, tcp: '127.0.0.1:1', instance: 'oc-wire', queues: [{ queue: 'apu', models: ['big-moe'] }] },
+  );
+  try {
+    const keyed = { headers: {} };
+    await hooks['chat.headers'](
+      { sessionID: 'ses_wire', agent: 'build', model: { id: 'default', providerID: 'apu', api: { id: 'big-moe' } }, message: { id: 'msg_1' } },
+      keyed,
+    );
+    assert.equal(keyed.headers['x-tan-client'], 'oc-wire', 'gated by api.id, not by the config key');
+    assert.equal(leaseOf('ses_wire').model, 'big-moe');
+    queues.snapshot().queues.forEach((q) => q.active.forEach((a) => queues.forceRelease(a.leaseId)));
+
+    const plain = { headers: {} };
+    await hooks['chat.headers'](
+      { sessionID: 'ses_wire', agent: 'build', model: { id: 'big-moe', providerID: 'apu' }, message: { id: 'msg_1' } },
+      plain,
+    );
+    assert.equal(plain.headers['x-tan-client'], 'oc-wire', 'no api block: the id is the wire id');
+  } finally {
+    queues.snapshot().queues.forEach((q) => q.active.forEach((a) => queues.forceRelease(a.leaseId)));
+    hooks.dispose();
+  }
+});
+
+test('with no queues option the plugin asks the daemon: a mapped model is gated and named, an unmapped one is not', { timeout: 10_000 }, async () => {
+  const hooks = await server(
+    {
+      client: fakeSdk({
+        session: { id: 'ses_disc', title: 'New session - 2026-12-18T01:02:03.004Z' },
+        messages: [{ info: { role: 'user', id: 'msg_1' }, parts: [{ type: 'text', text: 'Fix the   deploy script\nplease' }] }],
+      }),
+    },
+    { sock: sockPath, tcp: '127.0.0.1:1', instance: 'oc-disc' },
+  );
+  try {
+    const mapped = { headers: {} };
+    await hooks['chat.headers']({ sessionID: 'ses_disc', agent: 'build', model: { id: 'big-moe', providerID: 'apu' }, message: { id: 'msg_1' } }, mapped);
+    assert.equal(mapped.headers['x-tan-client'], 'oc-disc', 'no queues option, and the daemon still queued it');
+    assert.ok(mapped.headers['x-tan-claim']);
+    const lease = leaseOf('ses_disc');
+    assert.equal(lease.sessionTitle, 'Fix the deploy script please', 'no real title yet: the instruction heads the card');
+    assert.equal(lease.description, 'interactive-chat · turn 1 · “Fix the deploy script please”');
+    assert.deepEqual(lease.meta, { agent: 'build', titleFrom: 'prompt' });
+
+    const before = queues.snapshot().totals.active;
+    const unmapped = { headers: {} };
+    await hooks['chat.headers']({ sessionID: 'ses_disc', agent: 'build', model: { id: 'some-cloud-model', providerID: 'cloud' }, message: { id: 'msg_1' } }, unmapped);
+    assert.deepEqual(unmapped.headers, {}, 'the daemon calls it unmapped: no claim headers');
+    assert.equal(queues.snapshot().totals.active, before, 'and the synthetic lease it handed out was released');
+  } finally {
+    queues.snapshot().queues.forEach((q) => q.active.forEach((a) => queues.forceRelease(a.leaseId)));
+    hooks.dispose();
+  }
+});
+
 test('metaTimeoutMs raises the naming ceiling above the 250 ms default', { timeout: 10_000 }, async () => {
   const slowSdk = () => ({
     session: {

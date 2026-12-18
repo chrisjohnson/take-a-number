@@ -19,9 +19,11 @@
 // admission ROUTING key (queues.js queueFor falls back to it), never as card
 // metadata, so sending it could move a call to another queue.
 
-import { bounded, cleanTitle, describeCall, kindForAgent, sanitizeText } from './naming.mjs';
+import { bounded, cleanTitle, describeCall, kindForAgent, promptSnippet, sanitizeText } from './naming.mjs';
 
 const DEFAULT_ACQUIRE_TIMEOUT_MS = 600_000;
+// How long a model the daemon called unmapped is left alone (discovery mode only).
+const DEFAULT_UNMAPPED_TTL_MS = 60_000;
 // Ceiling on the naming lookup, well inside the client's own ~300 ms fail-open.
 const DEFAULT_DESCRIBE_TIMEOUT_MS = 250;
 
@@ -32,7 +34,8 @@ function isObject(value) {
 export function createGate({
   tan,
   instance,
-  queues = [],
+  queues,
+  unmappedTtlMs = DEFAULT_UNMAPPED_TTL_MS,
   acquireTimeoutMs = DEFAULT_ACQUIRE_TIMEOUT_MS,
   describeTimeoutMs = DEFAULT_DESCRIBE_TIMEOUT_MS,
   now = Date.now,
@@ -40,11 +43,38 @@ export function createGate({
 } = {}) {
   if (!tan) throw new Error('createGate needs a tan client');
   if (typeof instance !== 'string' || instance === '') throw new Error('createGate needs an instance name');
-  // Plugin-side view of the daemon's queue map. The daemon stays authoritative:
-  // a model absent here passes through with no round-trip, and a model present
-  // here but absent there comes back `unlimited` and degrades to pass-through.
+  // Which models are gated. Two modes:
+  //   * `queues` is an array (even an empty one): the plugin's own view of the
+  //     daemon's queue map. A model absent from it passes through with no
+  //     round-trip, and one present here but absent there comes back `unlimited`
+  //     and degrades to pass-through. The daemon stays authoritative.
+  //   * `queues` omitted: nothing to keep in sync. Every model is offered to the
+  //     daemon, which knows its own map; one it calls unmapped is remembered for
+  //     `unmappedTtlMs` so it costs one round-trip a minute, not one a call.
+  // The second is the default because the first, left unconfigured, gated
+  // nothing at all and the cards were never named.
+  const discover = !Array.isArray(queues);
   const mapped = new Set();
-  for (const q of queues) for (const m of q?.models ?? []) if (typeof m === 'string' && m !== '') mapped.add(m);
+  if (!discover) for (const q of queues) for (const m of q?.models ?? []) if (typeof m === 'string' && m !== '') mapped.add(m);
+  const unmappedUntil = new Map();
+
+  function isGated(model) {
+    if (!discover) return mapped.has(model);
+    const until = unmappedUntil.get(model);
+    if (until === undefined) return true;
+    if (now() >= until) {
+      unmappedUntil.delete(model);
+      return true;
+    }
+    return false;
+  }
+
+  function rememberUnmapped(model) {
+    if (!discover) return;
+    // bounded: a stream of distinct model names must not grow this forever
+    if (unmappedUntil.size >= 256) unmappedUntil.delete(unmappedUntil.keys().next().value);
+    unmappedUntil.set(model, now() + unmappedTtlMs);
+  }
 
   function claimHeaders(grant) {
     // A grant without a claim token cannot be claimed at the proxy; passing it
@@ -80,7 +110,11 @@ export function createGate({
     // better than the session can; otherwise the session decides the kind.
     const rawKind = kindForAgent(agent) ?? (typeof meta.kind === 'string' && meta.kind !== '' ? meta.kind : 'opencode');
     const kind = sanitizeText(rawKind) ?? 'opencode';
-    const title = cleanTitle(meta.sessionTitle);
+    // The session's own title when it has one; until then (opencode names a session
+    // with a call that runs alongside the first turn) what the user asked for, so a
+    // card is never headed by a bare process identity.
+    const realTitle = cleanTitle(meta.sessionTitle);
+    const title = realTitle ?? promptSnippet(meta.prompt);
     const turn = Number.isInteger(meta.turn) && meta.turn >= 1 ? meta.turn : null;
     // The agent name is what the old generic description carried; keep it
     // queryable in `meta` (stored and audited verbatim) now that the card reads
@@ -92,21 +126,26 @@ export function createGate({
     fields.description = describeCall({ kind, turn, title, agent: who });
     if (title !== null) fields.sessionTitle = title;
     if (turn !== null) fields.turn = turn;
-    if (who !== null) fields.meta = { agent: who };
+    if (who !== null || (title !== null && realTitle === null)) {
+      fields.meta = {};
+      if (who !== null) fields.meta.agent = who;
+      if (title !== null && realTitle === null) fields.meta.titleFrom = 'prompt'; // not the session's title: the user's words
+    }
     return fields;
   }
 
   async function gate({ model, sessionID, agent, messageID } = {}) {
     if (typeof model !== 'string' || model === '') return {};
-    if (!mapped.has(model)) return {};
+    if (!isGated(model)) return {};
     const meta = await naming(sessionID, messageID);
     const fields = fieldsFor({ model, sessionID, agent }, meta);
     let result;
     try {
       result = await tan.acquire(fields);
-    } catch {
+    } catch (error) {
       // Daemon refused (queue full, reject mode, protocol): fail open. The
       // proxy's hard path is the backstop for admission policy.
+      if (error?.code === 'UNMAPPED_REJECTED') rememberUnmapped(model);
       return {};
     }
     if (result.status === 'degraded') return {};
@@ -114,6 +153,7 @@ export function createGate({
       // Stale plugin map: the daemon says unmapped. Pass through and release
       // the synthetic lease at once (it counts against nothing).
       tan.release(result.leaseId);
+      rememberUnmapped(model);
       return {};
     }
     if (result.status === 'granted') return claimHeaders(result);

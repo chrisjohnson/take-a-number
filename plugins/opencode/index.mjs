@@ -38,6 +38,19 @@ function configured(options, key, env) {
   return typeof process.env[env] === 'string' ? process.env[env] : '';
 }
 
+/**
+ * The model id the request will carry, which is what the proxy and the daemon's
+ * queue map know it by. opencode's `model.id` is the provider's config KEY
+ * (`default`), while `model.api.id` is the id sent on the wire when the config
+ * overrides it (`"id": "mana-vault/default"`); with no override they are equal.
+ * Gating on the key made every such model look unmapped and pass through ungated.
+ */
+export function wireModelId(model) {
+  const wire = model?.api?.id;
+  if (typeof wire === 'string' && wire !== '') return wire;
+  return typeof model?.id === 'string' ? model.id : undefined;
+}
+
 export const server = async (input, options = {}) => {
   if (options.enabled === false) return {};
   const instance = typeof options.instance === 'string' && options.instance !== '' ? options.instance : 'opencode';
@@ -68,7 +81,9 @@ export const server = async (input, options = {}) => {
   const { gate } = createGate({
     tan,
     instance,
-    queues: Array.isArray(options.queues) ? options.queues : [],
+    // omitted = ask the daemon which models are queued; an array pins the plugin's own view
+    queues: Array.isArray(options.queues) ? options.queues : undefined,
+    unmappedTtlMs: positiveOr(options.unmappedTtlMs, 60_000),
     acquireTimeoutMs: positiveOr(options.acquireTimeoutMs, 600_000),
     describeTimeoutMs: metaTimeoutMs,
     describe: (args) => meta.describe(args),
@@ -77,7 +92,7 @@ export const server = async (input, options = {}) => {
     'chat.headers': async (hookInput, output) => {
       try {
         const headers = await gate({
-          model: hookInput?.model?.id,
+          model: wireModelId(hookInput?.model),
           sessionID: hookInput?.sessionID,
           agent: hookInput?.agent,
           messageID: hookInput?.message?.id,

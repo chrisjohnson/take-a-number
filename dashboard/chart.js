@@ -14,7 +14,11 @@
  *     the daemon the whole picture simply slides left.
  *
  * What the picture says (the point of the chart):
- *   - the filled line is overall throughput, tokens/sec — "are we humming along?"
+ *   - the bold filled line is overall throughput, tokens/sec — "are we humming along?"
+ *     (an exponential moving average of the queue's 500 ms buckets, not a running mean)
+ *   - behind it, one thin line per concurrent request in its own colour: that
+ *     request's raw 500 ms rate, drawn only while it was producing. Their sum is
+ *     the queue's raw rate, so you can see which request is eating the GPU.
  *   - hatched orange bands (and a solid strip along the floor) mark PREFILL: time a
  *     call spent chewing its prompt before the first token came back
  *   - the dashed step line is call / no call, kept from the old busy graph
@@ -27,6 +31,63 @@
 export const HOLD_MS = 1000;
 /** Smoothing time constant for the bold line. The raw 500 ms buckets stay visible, faint. */
 export const SMOOTH_MS = 1500;
+
+// --- per-request colours --------------------------------------------------------
+
+/**
+ * Colours for the per-request lines. None is orange (that is prefill's), and they
+ * are handed out in an order that keeps the first few (the usual concurrency) as far
+ * apart as the wheel allows: purple, teal, pink, amber, then the harder-to-tell-apart
+ * red, green, slate and indigo.
+ */
+export const REQUEST_COLORS = ['#a855f7', '#14b8a6', '#ec4899', '#eab308', '#ef4444', '#22c55e', '#64748b', '#4f46e5'];
+
+/**
+ * Hands out a colour per request id and keeps it for as long as the request is in
+ * the window, so a line never changes colour as the chart scrolls. A new request
+ * gets, in this order of preference: a colour no LIVE request holds (requests
+ * running together must look different), then the colour fewest requests in the
+ * window hold, then the one handed out longest ago. With more requests in two
+ * minutes than colours (an agent's housekeeping calls make that normal) the newest
+ * still differ from each other. Stateful on purpose (one per chart); `avoid` keeps
+ * a request off the colour of the bold line.
+ */
+export function createRequestColors(palette = REQUEST_COLORS) {
+  const byId = new Map();
+  const handedOut = new Map(); // colour -> when it was last given to a request (a counter)
+  let clock = 0;
+  return {
+    /** Make the assignments cover exactly `ids` (oldest first); `live` are the ids still running. Read with `get`. */
+    sync(ids, avoid = null, live = []) {
+      const keep = new Set(ids);
+      for (const id of [...byId.keys()]) if (!keep.has(id)) byId.delete(id);
+      const running = new Set(live);
+      const usable = palette.filter((color) => color !== avoid);
+      const pool = usable.length > 0 ? usable : palette;
+      for (const id of ids) {
+        if (byId.has(id)) continue;
+        const holders = new Map(pool.map((color) => [color, 0]));
+        const busy = new Set();
+        for (const [other, color] of byId) {
+          if (holders.has(color)) holders.set(color, holders.get(color) + 1);
+          if (running.has(other)) busy.add(color);
+        }
+        const free = pool.filter((color) => !busy.has(color));
+        const candidates = free.length > 0 ? free : pool;
+        let best = candidates[0];
+        for (const color of candidates) {
+          const better = holders.get(color) - holders.get(best) || (handedOut.get(color) ?? -1) - (handedOut.get(best) ?? -1);
+          if (better < 0) best = color;
+        }
+        byId.set(id, best);
+        handedOut.set(best, (clock += 1));
+      }
+    },
+    get(id) {
+      return byId.get(id) ?? null;
+    },
+  };
+}
 
 // --- pure data ------------------------------------------------------------------
 
@@ -117,6 +178,16 @@ export function buildSeries(tp, { now, frameAge = 0, state = { busy: false, pref
   let prefill = tp.prefill.slice();
   let endAt = tp.endAt;
   let live = null; // {at, rate}: the open bucket's running estimate, drawn at the edge
+  // One series per request the daemon told us about (absent from an older daemon: no lines, no harm).
+  // The daemon sends each trimmed to the stretch that has tokens (`from` = its first bucket in the window).
+  const requests = (Array.isArray(tp.requests) ? tp.requests : [])
+    .filter((r) => r && typeof r.id === 'string' && Array.isArray(r.tokens))
+    .map((r) => {
+      const own = new Array(count).fill(0);
+      const from = Number.isInteger(r.from) && r.from >= 0 ? r.from : 0;
+      r.tokens.forEach((n, k) => { if (from + k < count) own[from + k] = n * perSec; });
+      return { id: r.id, label: typeof r.label === 'string' ? r.label : null, live: r.live === true, open: r.open ?? 0, rate: own, liveRate: null };
+    });
 
   const targetEnd = Math.floor(now / bm) * bm;
   if (frameAge >= holdMs && targetEnd > endAt) {
@@ -130,7 +201,9 @@ export function buildSeries(tp, { now, frameAge = 0, state = { busy: false, pref
       rate.push(i === 0 ? carried : 0);
       busy.push(state.busy ? 1 : 0);
       prefill.push(state.prefilling || 0);
+      for (const r of requests) r.rate.push(i === 0 ? r.open * perSec : 0);
     }
+    for (const r of requests) r.rate = r.rate.slice(add);
     rate = rate.slice(add);
     busy = busy.slice(add);
     prefill = prefill.slice(add);
@@ -141,8 +214,12 @@ export function buildSeries(tp, { now, frameAge = 0, state = { busy: false, pref
     const elapsed = Math.min(bm, Math.max(0, tp.open.elapsedMs));
     const projected = tp.open.tokens + (tp.tokens[count - 1] * (bm - elapsed)) / bm; // tokens this bucket would hold
     live = { at: tp.endAt + elapsed, rate: projected * perSec };
+    // the same estimate per request (`rate` is already tok/s, `open` is tokens)
+    for (const r of requests) {
+      if (r.live) r.liveRate = r.open * perSec + (r.rate[count - 1] * (bm - elapsed)) / bm;
+    }
   }
-  return { bucketMs: bm, endAt, rate, busy, prefill, live };
+  return { bucketMs: bm, endAt, rate, busy, prefill, live, requests };
 }
 
 function shiftTo(series, endAt) {
@@ -155,15 +232,54 @@ function shiftTo(series, endAt) {
     const pad = Math.min(-delta, n);
     return new Array(pad).fill(fill).concat(arr.slice(0, n - pad));
   };
-  return { ...series, endAt, rate: fix(series.rate, 0), busy: fix(series.busy, 0), prefill: fix(series.prefill, 0) };
+  return {
+    ...series,
+    endAt,
+    rate: fix(series.rate, 0),
+    busy: fix(series.busy, 0),
+    prefill: fix(series.prefill, 0),
+    requests: series.requests.map((r) => ({ ...r, rate: fix(r.rate, 0) })),
+  };
+}
+
+/**
+ * The per-request lines of one queue. A request is drawn from its first token to
+ * its last (a stall in between is a real zero and stays on the line), and on to
+ * the live edge while it still holds its slot, so a stuck request visibly drops
+ * to zero instead of just ending.
+ */
+function requestLines(s, layerColor, colors, n) {
+  const withData = s.requests.filter((r) => r.rate.some((v) => v > 0) || r.liveRate !== null);
+  // every id the daemon sent, not just the drawable ones: the dashboard syncs the same set when a frame
+  // arrives, so the two never disagree about who holds which colour
+  if (colors) colors.sync(s.requests.map((r) => r.id), layerColor, s.requests.filter((r) => r.live).map((r) => r.id));
+  return withData.map((r, i) => {
+    let from = r.rate.findIndex((v) => v > 0);
+    let to = r.rate.length - 1 - [...r.rate].reverse().findIndex((v) => v > 0);
+    if (from === -1) { from = n; to = n - 1; } // nothing complete yet: only the live edge
+    if (r.live) to = n - 1;
+    return {
+      id: r.id,
+      label: r.label,
+      live: r.live,
+      color: colors?.get(r.id) ?? REQUEST_COLORS[i % REQUEST_COLORS.length],
+      raw: r.rate,
+      from,
+      to,
+      liveValue: r.live ? r.liveRate : null,
+    };
+  });
 }
 
 /**
  * Build a drawable model from one or more queues.
- * One entry draws a single line; several stack (the "all queues" chart).
+ * One entry draws a single line (and, behind it, one line per request); several
+ * stack (the "all queues" chart, which has no per-request lines: they would only
+ * be noise at that scale).
  *
  * @param {Array<{tp: object, color: string, state?: object}>} entries
- * @param {{now:number, frameAge?:number}} view
+ * @param {{now:number, frameAge?:number, requestColors?: {sync:Function, get:Function}}} view
+ *   requestColors: a createRequestColors() kept by the caller, so a request keeps its colour
  */
 export function makeModel(entries, view) {
   const series = entries
@@ -194,6 +310,8 @@ export function makeModel(entries, view) {
     });
   }
 
+  const requests = aligned.length === 1 ? requestLines(aligned[0].s, aligned[0].entry.color, view.requestColors, n) : [];
+
   const totalSmooth = Array.from({ length: n }, (_, i) => layers.reduce((sum, layer) => sum + layer.smooth[i], 0));
   const totalLive = liveValues === null ? null : liveValues.reduce((a, b) => a + b, 0);
   const peak = Math.max(0, ...totalSmooth, totalLive ?? 0);
@@ -202,6 +320,7 @@ export function makeModel(entries, view) {
     endAt,
     count: n,
     layers,
+    requests,
     prefill: maxOf((s) => s.prefill),
     busy: maxOf((s) => s.busy),
     liveAt,
@@ -228,6 +347,7 @@ export function rgba(color, alpha) {
 }
 
 const pad2 = (n) => String(n).padStart(2, '0');
+const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
 /**
  * Paint `model` onto `ctx` (a 2D context already scaled to CSS pixels).
@@ -359,8 +479,38 @@ export function drawChart(ctx, W, H, model, view) {
     ctx.closePath();
     ctx.fillStyle = grad;
     ctx.fill();
-    // faint raw 500 ms detail under the bold line (single-layer charts only)
-    if (model.layers.length === 1) {
+    // One thin line per request, behind the bold one: each request's own raw 500 ms
+    // rate, from its first token to its last (and to the live edge while it runs).
+    if (model.layers.length === 1 && model.requests.length > 0) {
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      model.requests.forEach((req) => {
+        const pts = [];
+        for (let i = Math.max(0, req.from); i <= req.to && i < n; i += 1) {
+          const x = xOf(i);
+          if (x < -10) continue;
+          pts.push([x, ty(req.raw[i])]);
+        }
+        if (req.liveValue !== null && xLive !== null) pts.push([xLive, ty(req.liveValue)]);
+        if (pts.length === 0) return;
+        ctx.strokeStyle = rgba(req.color, 0.8);
+        ctx.fillStyle = rgba(req.color, 0.8);
+        if (pts.length === 1) {
+          ctx.beginPath();
+          ctx.arc(pts[0][0], pts[0][1], 1.6, 0, Math.PI * 2);
+          ctx.fill();
+          return;
+        }
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        pts.forEach(([x, y], k) => (k === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+        ctx.stroke();
+      });
+      ctx.restore();
+    } else if (model.layers.length === 1) {
+      // an older daemon sends no per-request data: the queue's raw 500 ms rate, faint
+
       ctx.beginPath();
       let started = false;
       for (let i = 0; i < n; i += 1) {
@@ -453,7 +603,12 @@ export function drawChart(ctx, W, H, model, view) {
     const i = Math.min(n - 1, Math.max(0, Math.floor((t - bucketStart(0)) / bm)));
     if (t >= bucketStart(0) && t <= model.endAt + bm) {
       const total = model.layers.reduce((sum, layer) => sum + layer.raw[i], 0);
-      hover = { ago: (now - t) / 1000, rate: total, prefill: model.prefill[i], busy: model.busy[i] };
+      // who was producing tokens in this bucket, biggest first (a finished request is still identifiable here)
+      const here = model.requests
+        .filter((req) => i >= req.from && i <= req.to && req.raw[i] > 0)
+        .map((req) => ({ id: req.id, label: req.label, color: req.color, rate: req.raw[i] }))
+        .sort((a, b) => b.rate - a.rate);
+      hover = { ago: (now - t) / 1000, rate: total, prefill: model.prefill[i], busy: model.busy[i], requests: here };
       ctx.strokeStyle = rgba(palette.text, 0.55);
       ctx.lineWidth = 1;
       ctx.setLineDash([2, 2]);
@@ -463,15 +618,29 @@ export function drawChart(ctx, W, H, model, view) {
       ctx.stroke();
       ctx.setLineDash([]);
       const label = `${Math.round(total)} tok/s · −${hover.ago.toFixed(1)}s${hover.prefill > 0.02 ? ' · prefill' : ''}`;
-      const w = ctx.measureText(label).width + 10;
+      const ROW_H = 12;
+      const shownRows = here.slice(0, 4);
+      const rowText = (row) => `${Math.round(row.rate)}  ${clip(row.label || 'request', 30)}`;
+      let w = ctx.measureText(label).width + 10;
+      shownRows.forEach((row) => { w = Math.max(w, ctx.measureText(rowText(row)).width + 26); });
+      const extra = here.length - shownRows.length;
+      const h = 15 + shownRows.length * ROW_H + (extra > 0 ? ROW_H : 0);
       const bx = Math.min(W - w - 2, Math.max(2, hoverX - w / 2));
       ctx.fillStyle = rgba(palette.bg, 0.94);
-      ctx.fillRect(bx, 2, w, 15);
+      ctx.fillRect(bx, 2, w, h);
       ctx.strokeStyle = rgba(palette.grid, 1);
-      ctx.strokeRect(bx + 0.5, 2.5, w - 1, 14);
+      ctx.strokeRect(bx + 0.5, 2.5, w - 1, h - 1);
       ctx.fillStyle = palette.text;
       ctx.textAlign = 'left';
       ctx.fillText(label, bx + 5, 12.5);
+      shownRows.forEach((row, k) => {
+        const y = 12.5 + (k + 1) * ROW_H;
+        ctx.fillStyle = row.color;
+        ctx.fillRect(bx + 5, y - 4, 10, 2);
+        ctx.fillStyle = palette.text;
+        ctx.fillText(rowText(row), bx + 19, y);
+      });
+      if (extra > 0) ctx.fillText(`+${extra} more`, bx + 19, 12.5 + (shownRows.length + 1) * ROW_H);
     }
   }
   ctx.restore();
@@ -481,5 +650,5 @@ export function drawChart(ctx, W, H, model, view) {
 // Browser surface: dashboard/index.html loads this as a module script and the
 // classic-script app.js reaches it through window.TAN_CHART.
 if (typeof window !== 'undefined') {
-  window.TAN_CHART = { buildSeries, makeModel, drawChart, ema, niceCeil, easeCeiling, rgba, HOLD_MS, SMOOTH_MS };
+  window.TAN_CHART = { buildSeries, makeModel, drawChart, ema, niceCeil, easeCeiling, rgba, createRequestColors, REQUEST_COLORS, HOLD_MS, SMOOTH_MS };
 }

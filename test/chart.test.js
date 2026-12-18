@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { ema, niceCeil, easeCeiling, CEIL_HOLD_MS, CEIL_SLACK, buildSeries, makeModel, drawChart, rgba, HOLD_MS } from '../dashboard/chart.js';
+import { ema, niceCeil, easeCeiling, CEIL_HOLD_MS, CEIL_SLACK, buildSeries, makeModel, drawChart, rgba, HOLD_MS, createRequestColors, REQUEST_COLORS } from '../dashboard/chart.js';
 import { createSimulator } from '../dashboard/sim.js';
 
 const T0 = 1_700_000_000_000;
@@ -15,8 +15,8 @@ const BM = 500;
 const N = 240;
 
 /** A throughput object the way the daemon sends it. */
-function tp({ endAt = T0, tokens = new Array(N).fill(0), busy = new Array(N).fill(0), prefill = new Array(N).fill(0), open = { tokens: 0, elapsedMs: 0 } } = {}) {
-  return { bucketMs: BM, endAt, tokens, busy, prefill, open, total: 0 };
+function tp({ endAt = T0, tokens = new Array(N).fill(0), busy = new Array(N).fill(0), prefill = new Array(N).fill(0), open = { tokens: 0, elapsedMs: 0 }, requests } = {}) {
+  return { bucketMs: BM, endAt, tokens, busy, prefill, open, total: 0, ...(requests === undefined ? {} : { requests }) };
 }
 const idle = { busy: false, prefilling: 0 };
 
@@ -377,4 +377,260 @@ test('after a long lull the ceiling is still falling gently: a 10x drop is far f
   const s = runCeiling({ yMax: 100, lowSince: null }, 10, 60_000);
   assert.ok(s.yMax > 12, `yMax ${s.yMax} after 60 s of silence`);
   assert.ok(s.yMax < 100, 'but it has started');
+});
+
+// --- per-request lines --------------------------------------------------------------------
+
+/** A request series the way the daemon sends it: trimmed to its first..last token, with `from` its offset in the window. `fill` is [index, tokens] pairs. */
+function req(id, fill, extra = {}) {
+  if (fill.length === 0) return { id, label: null, live: false, open: 0, from: 0, tokens: [], ...extra };
+  const idx = fill.map(([i]) => i);
+  const from = Math.min(...idx);
+  const tokens = new Array(Math.max(...idx) - from + 1).fill(0);
+  fill.forEach(([i, n]) => { tokens[i - from] = n; });
+  return { id, label: null, live: false, open: 0, from, tokens, ...extra };
+}
+
+test('buildSeries turns each request into tok/s on the same buckets as the queue', () => {
+  const t = tp({ tokens: Object.assign(new Array(N).fill(0), { [N - 1]: 30 }), requests: [req('a', [[N - 1, 10]]), req('b', [[N - 1, 20]])] });
+  const s = buildSeries(t, { now: T0 + 100, frameAge: 0, state: idle });
+  assert.deepEqual(s.requests.map((r) => r.id), ['a', 'b']);
+  assert.equal(s.requests[0].rate[N - 1], 20);
+  assert.equal(s.requests[1].rate[N - 1], 40);
+  assert.equal(s.rate[N - 1], 60, 'the requests sum to the queue');
+});
+
+test('a daemon that sends no per-request data still charts (no lines, no error)', () => {
+  const s = buildSeries(tp(), { now: T0, frameAge: 0, state: idle });
+  assert.deepEqual(s.requests, []);
+  const model = makeModel([{ tp: tp(), color: '#3b82f6', state: idle }], { now: T0, frameAge: 0 });
+  assert.deepEqual(model.requests, []);
+  assert.deepEqual(buildSeries(tp({ requests: [null, { id: 3, tokens: [] }, { id: 'ok' }] }), { now: T0, frameAge: 0 }).requests, [], 'malformed entries are skipped');
+});
+
+test('the live edge of a live request eases like the queue\'s; a finished request gets none', () => {
+  const t = tp({
+    tokens: Object.assign(new Array(N).fill(0), { [N - 1]: 20 }),
+    open: { tokens: 6, elapsedMs: 250 },
+    requests: [req('run', [[N - 1, 20]], { live: true, open: 6 }), req('done', [[N - 1, 0], [N - 5, 3]], { live: false })],
+  });
+  const s = buildSeries(t, { now: T0 + 250, frameAge: 0, state: idle });
+  const run = s.requests.find((r) => r.id === 'run');
+  // 6 tokens so far + 20 tokens/bucket * the unseen half, over a 500 ms bucket
+  assert.equal(run.liveRate, (6 + 20 * 0.5) * 2);
+  assert.equal(s.requests.find((r) => r.id === 'done').liveRate, null);
+});
+
+test('a stale frame scrolls zeros into every request, keeping what its open bucket held', () => {
+  const t = tp({ open: { tokens: 5, elapsedMs: 100 }, tokens: new Array(N).fill(0), requests: [req('a', [[N - 1, 4]], { live: true, open: 5 })] });
+  const s = buildSeries(t, { now: T0 + 3 * BM, frameAge: 5000, state: { busy: true, prefilling: 0 } });
+  const a = s.requests[0];
+  assert.equal(a.rate.length, N);
+  assert.deepEqual(a.rate.slice(-3), [10, 0, 0], 'the open bucket\'s tokens first, then silence');
+  assert.equal(a.rate[N - 4], 8, 'and the history slid left by three');
+  assert.equal(a.liveRate, null);
+});
+
+test('requests of a queue whose ring ends earlier are slid back with it', () => {
+  const model = makeModel([
+    { tp: tp({ endAt: T0, requests: [req('a', [[N - 1, 5]])] }), color: '#111', state: idle },
+    { tp: tp({ endAt: T0 + 2 * BM }), color: '#222', state: idle },
+  ], { now: T0 + 1000, frameAge: 0 });
+  assert.deepEqual(model.requests, [], 'a stacked (all-queues) chart has no per-request lines');
+  const single = makeModel([{ tp: tp({ endAt: T0, requests: [req('a', [[N - 1, 5]])] }), color: '#111', state: idle }], { now: T0 + 1000, frameAge: 0 });
+  assert.equal(single.requests.length, 1);
+});
+
+test('a request is drawn from its first token to its last, and to the live edge while it runs', () => {
+  const t = tp({
+    open: { tokens: 3, elapsedMs: 250 },
+    requests: [
+      req('ended', [[100, 5], [101, 6], [105, 4]]),
+      req('running', [[200, 4], [201, 4]], { live: true, open: 3 }),
+    ],
+  });
+  const model = makeModel([{ tp: t, color: '#3b82f6', state: idle }], { now: T0 + 250, frameAge: 0 });
+  const [ended, running] = model.requests;
+  assert.deepEqual([ended.from, ended.to], [100, 105], 'a stall inside the span stays on the line as zeros');
+  assert.equal(ended.liveValue, null);
+  assert.deepEqual([running.from, running.to], [200, N - 1], 'a live request runs on to the edge, so a stall shows as a drop');
+  assert.ok(running.liveValue > 0);
+});
+
+test('a request that has only just started has nothing complete yet: it is a dot at the live edge', () => {
+  const t = tp({ open: { tokens: 3, elapsedMs: 250 }, requests: [req('new', [], { live: true, open: 3 })] });
+  const [r] = makeModel([{ tp: t, color: '#3b82f6', state: idle }], { now: T0 + 250, frameAge: 0 }).requests;
+  assert.ok(r.from > r.to, 'no complete bucket to draw');
+  assert.ok(r.liveValue > 0);
+});
+
+test('request colours are stable while a request is in the window, and recycled when it leaves', () => {
+  const colors = createRequestColors();
+  colors.sync(['a', 'b']);
+  const a = colors.get('a');
+  const b = colors.get('b');
+  assert.notEqual(a, b);
+  colors.sync(['b', 'c', 'a']);
+  assert.equal(colors.get('a'), a, 'a kept its colour');
+  assert.equal(colors.get('b'), b);
+  assert.notEqual(colors.get('c'), a);
+  assert.notEqual(colors.get('c'), b);
+  colors.sync(['c']);
+  colors.sync(['c', 'd', 'e']);
+  assert.ok(REQUEST_COLORS.includes(colors.get('d')));
+  assert.equal(colors.get('gone'), null);
+});
+
+test('request colours skip the bold line\'s colour and never run out', () => {
+  const colors = createRequestColors();
+  const ids = Array.from({ length: REQUEST_COLORS.length + 5 }, (_, i) => `r${i}`);
+  colors.sync(ids.slice(0, 3), REQUEST_COLORS[0]);
+  ids.slice(0, 3).forEach((id) => assert.notEqual(colors.get(id), REQUEST_COLORS[0]));
+  colors.sync(ids, REQUEST_COLORS[0]);
+  ids.forEach((id) => assert.ok(REQUEST_COLORS.includes(colors.get(id)), `${id} has a colour even past the palette`));
+  assert.ok(REQUEST_COLORS.every((c) => c.startsWith('#')) && new Set(REQUEST_COLORS).size === REQUEST_COLORS.length);
+  assert.ok(!REQUEST_COLORS.includes('#f97316'), 'orange belongs to prefill');
+});
+
+test('makeModel gives each request the colour the allocator holds for it', () => {
+  const requestColors = createRequestColors();
+  const t = tp({ requests: [req('a', [[10, 1]]), req('b', [[10, 2]])] });
+  const first = makeModel([{ tp: t, color: '#3b82f6', state: idle }], { now: T0, frameAge: 0, requestColors });
+  const again = makeModel([{ tp: { ...t, requests: [t.requests[1]] }, color: '#3b82f6', state: idle }], { now: T0, frameAge: 0, requestColors });
+  assert.equal(again.requests[0].color, first.requests[1].color, 'b keeps its colour when a leaves');
+});
+
+/** A fake canvas that also remembers the stroke colour each stroke() was made with. */
+function colourCtx() {
+  const ctx = fakeCtx();
+  const strokes = [];
+  const real = ctx.stroke;
+  ctx.stroke = (...a) => { strokes.push({ style: ctx.strokeStyle, width: ctx.lineWidth }); real(...a); };
+  ctx.strokes = strokes;
+  return ctx;
+}
+
+test('drawChart strokes one thin line per request in that request\'s colour, and drops the faint aggregate', () => {
+  const requestColors = createRequestColors();
+  const t = tp({
+    tokens: Object.assign(new Array(N).fill(0), { 100: 20, 101: 20, 102: 20 }),
+    requests: [req('a', [[100, 10], [101, 10], [102, 10]]), req('b', [[100, 10], [101, 10], [102, 10]])],
+  });
+  const model = makeModel([{ tp: t, color: '#3b82f6', state: idle }], { now: T0, frameAge: 0, requestColors });
+  const ctx = colourCtx();
+  drawChart(ctx, 600, 140, model, { now: T0, clockOffset: 0, yMax: 100, palette: PALETTE });
+  model.requests.forEach((r) => {
+    assert.ok(ctx.strokes.some((s) => s.style === rgba(r.color, 0.8) && s.width === 1.4), `a line in ${r.color}`);
+  });
+  assert.ok(!ctx.strokes.some((s) => s.style === rgba('#3b82f6', 0.3)), 'the faint aggregate line is redundant once each request has its own');
+  assert.ok(ctx.strokes.some((s) => s.style === '#3b82f6' && s.width === 1.8), 'the bold line is still there');
+});
+
+test('drawChart falls back to the faint aggregate line when the daemon sent no per-request data', () => {
+  const t = tp({ tokens: Object.assign(new Array(N).fill(0), { 100: 20, 101: 20 }) });
+  const model = makeModel([{ tp: t, color: '#3b82f6', state: idle }], { now: T0, frameAge: 0 });
+  const ctx = colourCtx();
+  drawChart(ctx, 600, 140, model, { now: T0, clockOffset: 0, yMax: 100, palette: PALETTE });
+  assert.ok(ctx.strokes.some((s) => s.style === rgba('#3b82f6', 0.3)));
+});
+
+test('drawChart with request lines never hands the canvas a NaN, including a lone dot and a live edge', () => {
+  const t = tp({
+    open: { tokens: 4, elapsedMs: 200 },
+    tokens: Object.assign(new Array(N).fill(0), { [N - 2]: 12, [N - 1]: 12 }),
+    requests: [req('a', [[N - 2, 6], [N - 1, 6]], { live: true, open: 2 }), req('dot', [], { live: true, open: 2 })],
+  });
+  const model = makeModel([{ tp: t, color: '#3b82f6', state: { busy: true, prefilling: 0 } }], { now: T0 + 200, frameAge: 0, requestColors: createRequestColors() });
+  for (const hoverX of [null, 300, 599]) {
+    const ctx = fakeCtx();
+    drawChart(ctx, 600, 140, model, { now: T0 + 200, clockOffset: 0, yMax: 60, palette: PALETTE, hoverX });
+    ctx.calls.forEach(({ name, args }) => args.forEach((arg) => {
+      if (typeof arg === 'number') assert.ok(Number.isFinite(arg), `${name}(${args}) got ${arg}`);
+    }));
+    assert.ok(ctx.calls.some((c) => c.name === 'arc' && c.args[2] === 1.6), 'the lone request is a dot');
+  }
+});
+
+test('a daemon that sends full-window request series (no `from`) is understood too', () => {
+  const full = new Array(N).fill(0);
+  full[N - 1] = 10;
+  const s = buildSeries(tp({ requests: [{ id: 'a', label: null, live: false, open: 0, tokens: full }] }), { now: T0, frameAge: 0 });
+  assert.equal(s.requests[0].rate[N - 1], 20);
+});
+
+test('a trimmed series is placed at its offset, and one that overruns the window is clipped, not wrapped', () => {
+  const s = buildSeries(tp({ requests: [req('a', [[10, 1], [12, 2]]), { id: 'b', label: null, live: false, open: 0, from: N - 2, tokens: [4, 5, 6, 7] }] }), { now: T0, frameAge: 0 });
+  assert.deepEqual(s.requests[0].rate.slice(9, 14), [0, 2, 0, 4, 0]);
+  assert.deepEqual(s.requests[1].rate.slice(-3), [0, 8, 10]);
+  assert.equal(s.requests[1].rate.length, N);
+});
+
+test('hovering names who was producing tokens in that bucket, biggest first', () => {
+  const t = tp({
+    tokens: Object.assign(new Array(N).fill(0), { [N - 20]: 30 }),
+    requests: [req('a', [[N - 20, 10]], { label: 'Fix the deploy script' }), req('b', [[N - 20, 20]], { label: 'set-title · Fix the deploy script' }), req('c', [[N - 40, 5]])],
+  });
+  const requestColors = createRequestColors();
+  const model = makeModel([{ tp: t, color: '#3b82f6', state: idle }], { now: T0, frameAge: 0, requestColors });
+  const px = 600 * (1 - 9750 / (N * BM)); // the middle of bucket N-20, which spans 10 s..9.5 s before the edge
+  const out = drawChart(fakeCtx(), 600, 140, model, { now: T0, clockOffset: 0, yMax: 100, palette: PALETTE, hoverX: px });
+  assert.ok(out.hover);
+  assert.deepEqual(out.hover.requests.map((r) => [r.label, r.rate]), [['set-title · Fix the deploy script', 40], ['Fix the deploy script', 20]]);
+  assert.ok(out.hover.requests.every((r) => REQUEST_COLORS.includes(r.color)));
+  const none = drawChart(fakeCtx(), 600, 140, model, { now: T0, clockOffset: 0, yMax: 100, palette: PALETTE, hoverX: 10 });
+  assert.deepEqual(none.hover.requests, []);
+});
+
+test('the hover tooltip never hands the canvas a NaN, with many requests in one bucket', () => {
+  const requests = Array.from({ length: 9 }, (_, k) => req(`r${k}`, [[N - 20, k + 1]], { label: `request number ${k} with a rather long title that gets clipped` }));
+  const model = makeModel([{ tp: tp({ requests }), color: '#3b82f6', state: idle }], { now: T0, frameAge: 0, requestColors: createRequestColors() });
+  const px = 600 * (1 - 9750 / (N * BM)); // the middle of bucket N-20
+  const ctx = fakeCtx();
+  const out = drawChart(ctx, 600, 140, model, { now: T0, clockOffset: 0, yMax: 100, palette: PALETTE, hoverX: px });
+  assert.equal(out.hover.requests.length, 9);
+  ctx.calls.forEach(({ name, args }) => args.forEach((arg) => {
+    if (typeof arg === 'number') assert.ok(Number.isFinite(arg), `${name}(${args}) got ${arg}`);
+  }));
+  assert.ok(ctx.calls.some((c) => c.name === 'fillText' && /^\+5 more$/.test(c.args[0])), 'the rest are summarised, not drawn');
+});
+
+test('with more requests than colours, the newest still get colours that differ from each other', () => {
+  const colors = createRequestColors();
+  const ids = Array.from({ length: 40 }, (_, i) => `r${i}`);
+  colors.sync(ids);
+  const newest = ids.slice(-REQUEST_COLORS.length).map((id) => colors.get(id));
+  assert.equal(new Set(newest).size, REQUEST_COLORS.length, 'the last eight requests hold eight different colours');
+  // and the spread is even: no colour is held by many more requests than another
+  const held = new Map();
+  ids.forEach((id) => held.set(colors.get(id), (held.get(colors.get(id)) ?? 0) + 1));
+  assert.ok(Math.max(...held.values()) - Math.min(...held.values()) <= 1, JSON.stringify([...held]));
+});
+
+test('request colours are handed out in palette order at first, then recycled oldest first', () => {
+  const colors = createRequestColors();
+  colors.sync(['a', 'b', 'c']);
+  assert.deepEqual(['a', 'b', 'c'].map((id) => colors.get(id)), REQUEST_COLORS.slice(0, 3));
+  colors.sync(['b', 'c']); // a leaves: its colour is free again, but it was handed out longest ago of the free ones only after the unused ones
+  colors.sync(['b', 'c', 'd']);
+  assert.equal(colors.get('d'), REQUEST_COLORS[3], 'an untouched colour comes before a recycled one');
+});
+
+test('requests running together never share a colour, however many have come and gone', () => {
+  const colors = createRequestColors();
+  const finished = Array.from({ length: 30 }, (_, i) => `done${i}`);
+  // two requests are live at the end; the finished ones before them held every colour several times
+  const ids = [...finished, 'liveA', 'liveB', 'liveC'];
+  colors.sync(ids, null, ['liveA', 'liveB', 'liveC']);
+  const live = ['liveA', 'liveB', 'liveC'].map((id) => colors.get(id));
+  assert.equal(new Set(live).size, 3, JSON.stringify(live));
+  // and the next one that starts while those three run differs from all three
+  colors.sync([...ids, 'liveD'], null, ['liveA', 'liveB', 'liveC', 'liveD']);
+  assert.ok(!live.includes(colors.get('liveD')));
+});
+
+test('with every colour taken by live requests the allocator still answers', () => {
+  const colors = createRequestColors();
+  const ids = Array.from({ length: REQUEST_COLORS.length + 2 }, (_, i) => `r${i}`);
+  colors.sync(ids, null, ids);
+  ids.forEach((id) => assert.ok(REQUEST_COLORS.includes(colors.get(id))));
 });

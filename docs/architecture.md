@@ -62,17 +62,37 @@ The dashboard's headline chart is **tokens per second over the last two minutes*
 and stacked across all queues, drawn on a canvas that glides left in real time. It answers
 "are we humming along, or are sessions taxing the GPU?":
 
-- the filled line is throughput (a bold 1.5 s-smoothed line over the faint raw 500 ms buckets);
+- the bold filled line is throughput: the queue's tokens per second, smoothed with a causal
+  exponential moving average (1.5 s time constant). It is a smoothed *instantaneous* rate,
+  not a running average since some start;
+- behind it, **one thin line per request**, each in its own colour: that request's raw
+  500 ms rate, drawn from its first token to its last (and on to the live edge while it
+  still holds its slot, so a stalled request visibly drops to zero). Their sum is the
+  queue's raw rate, so you can see which request is taking the GPU. A single-queue chart
+  only; the all-queues chart has none. A daemon that sends no per-request data gets the
+  old faint raw line instead;
 - hatched orange bands with a solid strip on the floor mark **prefill**: a call's prompt
   being processed, no token back yet;
-- the dashed step line is **call / no call**.
+- the dashed step line is **call / no call**: high while at least one call holds a slot.
 
-Hover for the numbers under the cursor. Idle time is not averaged into anything: the line
-sits at zero. The daemon keeps a ring of 500 ms wall-clock-aligned buckets per queue,
-advanced lazily like the rest of the state machine, exposed as `queue.throughput` in
-`status`: `{ bucketMs, endAt, tokens[], busy[], prefill[], open, total }`. The dashboard
-tracks the daemon's clock from each frame's `asOf`, so a browser clock that is off by
-seconds does not misplace the graph.
+Hover for the numbers under the cursor, including which requests were producing tokens in
+that bucket. The legend lists the requests running now; a card's colour dot is its line.
+Idle time is not averaged into anything: the line sits at zero. The daemon keeps a ring of
+500 ms wall-clock-aligned buckets per queue, advanced lazily like the rest of the state
+machine, exposed as `queue.throughput` in `status`:
+`{ bucketMs, endAt, tokens[], busy[], prefill[], open, total, requests[] }`.
+
+`requests[]` is one `{ id, label, live, from, tokens[], open }` per request that produced
+tokens in the window, in first-seen order. `id` is the lease id, `label` is the session
+title (prefixed with the call kind when it is not an ordinary chat turn, so a session's
+title call and its chat call differ) or else the description, and `live` says the lease
+still holds its slot. `tokens` is the request's own series on the same buckets as the
+aggregate, **trimmed** to the stretch between its first and last non-empty bucket:
+`tokens[k]` belongs to bucket `from + k` (0 is the oldest) and everything outside is zero.
+`open` is its share of the still-filling bucket. Up to 64 requests are kept (the quietest
+is dropped first); attribution needs the token report to carry the lease, which the proxy's
+progress messages do. The dashboard tracks the daemon's clock from each frame's `asOf`, so
+a browser clock that is off by seconds does not misplace the graph.
 
 ## Dashboard without a daemon
 

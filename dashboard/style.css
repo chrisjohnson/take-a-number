@@ -76,6 +76,9 @@ html, body { margin: 0; }
 .mc-tp-key i{display:inline-block;width:16px;flex:none}
 .mc-tp-key i.line{height:2px;border-radius:1px;background:var(--mc-accent,#3b82f6)}
 .mc-tp-key i.hatch{height:8px;border-bottom:2px solid #f97316;background:repeating-linear-gradient(135deg,color-mix(in srgb,#f97316 45%,transparent) 0 2px,transparent 2px 5px)}
+.mc-tp-reqs{margin-top:2px}
+.mc-tp-name{max-width:30ch;overflow:hidden;text-overflow:ellipsis}
+.mc-req-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:baseline}
 .mc-tp-key i.dash{height:0;border-top:1.5px dashed var(--dsw-alias-label-secondary);opacity:.8}
 @keyframes mc-prefill{to{background-position:11.3px 0}}
 .mc-sc-rate{font:600 10px/14px ui-monospace,monospace;color:var(--mc-accent);white-space:nowrap}
