@@ -1,6 +1,6 @@
 {
   "name": "opencode-take-a-number",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "opencode plugin: gate model calls through the take-a-number queue (dynamic identity, claim-token headers, proxy-side release), over the daemon's socket or over HTTP.",
   "type": "module",
   "license": "MIT",

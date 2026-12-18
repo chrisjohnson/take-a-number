@@ -1,6 +1,6 @@
 {
   "name": "take-a-number",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "A fair, shared FIFO queue for the model calls on your machine: per-GPU queues, crash-safe leases, an admission proxy for any OpenAI-compatible server, audit trail and a live dashboard. Zero dependencies.",
   "keywords": [
     "llm",

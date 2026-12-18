@@ -12,6 +12,8 @@ import {
   genericDescription,
   kindForAgent,
   kindForSession,
+  promptSnippet,
+  PROMPT_MAX,
 } from '../naming.mjs';
 
 // The four cases in dsh-plugins/packages/take-a-number/test/gate.test.mjs: the
@@ -194,4 +196,35 @@ test('bounded leaves no timer behind after it times out', async () => {
   const baseline = pendingTimeouts();
   assert.equal(await bounded(new Promise(() => {}), 5, 'fallback'), 'fallback');
   assert.equal(pendingTimeouts(), baseline, 'the fired guard is gone');
+});
+
+// --- promptSnippet: the user's words as a stand-in title ------------------------------
+
+test('promptSnippet flattens whitespace and control characters', () => {
+  assert.equal(promptSnippet('  fix   the\n\tdeploy\u001b[31m script  '), 'fix the deploy [31m script');
+  assert.equal(promptSnippet('short'), 'short');
+});
+
+test('promptSnippet is null for nothing usable', () => {
+  for (const value of [undefined, null, 42, '', '   ', '\n\t\n']) assert.equal(promptSnippet(value), null, String(value));
+});
+
+test('promptSnippet cuts at a word near the end and ellipsises, within PROMPT_MAX', () => {
+  const out = promptSnippet('word '.repeat(50));
+  assert.ok(out.length <= PROMPT_MAX);
+  assert.ok(out.endsWith('word…'), out);
+});
+
+test('promptSnippet hard-cuts a long unbroken string, and never splits a surrogate pair', () => {
+  const blob = 'x'.repeat(500);
+  assert.equal(promptSnippet(blob).length, PROMPT_MAX);
+  const astral = '😀'.repeat(200);
+  const out = promptSnippet(astral);
+  assert.ok(out.length <= PROMPT_MAX);
+  assert.doesNotMatch(out, /[\ud800-\udbff](?![\udc00-\udfff])/, 'no lone high surrogate');
+  assert.equal(JSON.parse(JSON.stringify(out)), out, 'it survives the wire');
+});
+
+test('promptSnippet bounds the work it does on a huge message', () => {
+  assert.ok(promptSnippet('a '.repeat(5_000_000)).length <= PROMPT_MAX);
 });

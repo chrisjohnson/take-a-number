@@ -125,6 +125,26 @@
       '<span class="mc-tp-key"><i class="dash"></i>call / no call</span>';
   }
 
+  // One key per request that is running now, newest first: its colour and what a person
+  // would call it (the session title, else the instruction). Finished requests are not
+  // listed (a busy agent would fill the chart with keys); hover the chart to see who
+  // was producing tokens at any moment.
+  var MAX_REQUEST_KEYS = 6;
+  function setRequestLegend(view, requests) {
+    var live = requests.filter(function (r) { return r.live; }).reverse();
+    var shown = live.slice(0, MAX_REQUEST_KEYS);
+    var key = shown.map(function (r) { return r.id + r.color + (r.label || ''); }).join('|') + (live.length > shown.length ? '+' + (live.length - shown.length) : '');
+    if (key === view.requestsKey) return;
+    view.requestsKey = key;
+    var el = view.host.querySelector('[data-tp="requests"]');
+    if (!el) return;
+    el.hidden = shown.length === 0;
+    el.innerHTML = shown.map(function (r) {
+      var label = r.label || 'request';
+      return '<span class="mc-tp-key" title="' + esc(label) + '"><i class="line" style="background:' + esc(r.color) + '"></i><span class="mc-tp-name">' + esc(label) + '</span></span>';
+    }).join('') + (live.length > shown.length ? '<span class="mc-tp-key">+' + (live.length - shown.length) + ' more</span>' : '');
+  }
+
   function createChartView(host, title) {
     host.innerHTML =
       '<div class="mc-tp">' +
@@ -139,6 +159,7 @@
         '</div>' +
         '<div class="mc-tp-plot"><canvas role="img" aria-label="Throughput, last two minutes"></canvas></div>' +
         '<div class="mc-tp-legend" data-tp="legend">' + legendHtml(null) + '</div>' +
+        '<div class="mc-tp-legend mc-tp-reqs" data-tp="requests" hidden></div>' +
       '</div>';
     var canvas = host.querySelector('canvas');
     var view = {
@@ -151,6 +172,8 @@
       hoverX: null,
       w: 0, h: 0, dpr: 1,
       legendKey: '',
+      requestColors: null, // one colour per request, kept for as long as it is in the window
+      requestsKey: '',
       shown: {},
       lastLabelAt: 0,
     };
@@ -214,7 +237,9 @@
       view.canvas.width = Math.round(w * dpr);
       view.canvas.height = Math.round(h * dpr);
     }
+    if (!view.requestColors) view.requestColors = lib.createRequestColors();
     var model = lib.makeModel(view.entries, {
+      requestColors: view.requestColors,
       now: now,
       frameAge: Date.now() - receivedAt,
       // Polling fallback delivers a frame every FALLBACK_POLL_MS; do not read the gap between polls as silence.
@@ -236,6 +261,7 @@
       palette: palette(),
       hoverX: view.hoverX,
     });
+    if (view.entries.length === 1) setRequestLegend(view, model.requests);
     setText(view, 'now', fmtRate(model.stats.now));
     setText(view, 'peak', fmtRate(model.stats.peak));
     var t = Date.now();
@@ -317,7 +343,7 @@
     return '';
   }
 
-  function cardHtml(entry, state, position) {
+  function cardHtml(entry, state, position, lineColor) {
     var active = state === 'active';
     var tags =
       '<span class="mc-tag">' + esc(entry.identity || 'unknown') + '</span>' +
@@ -336,7 +362,10 @@
         '<span class="mc-sc-state ' + (active ? 'live' : 'queued') + '"><i></i>' + (active ? 'live' : 'queued #' + position) + '</span>' +
         '<span class="mc-sc-time">' + fmtMs(active ? entry.elapsedMs : entry.waitedMs) + '</span>' +
       '</div>' +
-      '<div class="mc-sc-title">' + esc(cardTitle(entry)) + '</div>' +
+      '<div class="mc-sc-title">' +
+        (lineColor ? '<i class="mc-req-dot" title="this call\'s line on the chart" style="background:' + esc(lineColor) + '"></i>' : '') +
+        esc(cardTitle(entry)) +
+      '</div>' +
       (entry.description ? '<div class="mc-sc-desc" title="' + esc(entry.description) + '">“' + esc(entry.description) + '”</div>' : '') +
       '<div class="mc-sc-meta">' + tags + '</div>' +
       (actions ? '<div class="mc-sc-actions">' + actions + '</div>' : '')
@@ -495,6 +524,13 @@
     card.el.querySelector('.mc-capbar > span').style.width = pct + '%';
     var state = queueState(queue);
     card.view.entries = queue.throughput ? [{ tp: queue.throughput, color: card.color, state: state }] : [];
+    // colours are settled when a frame arrives, so a call's card and its chart line agree from the first token
+    var lib = chartLib();
+    if (lib && queue.throughput) {
+      if (!card.view.requestColors) card.view.requestColors = lib.createRequestColors();
+      var reqs = queue.throughput.requests || [];
+      card.view.requestColors.sync(reqs.map(function (r) { return r.id; }), card.color, reqs.filter(function (r) { return r.live; }).map(function (r) { return r.id; }));
+    }
     card.el.querySelector('.mc-tp-slot').hidden = !queue.throughput;
     setBadge(card.view, 'prefill', state.prefilling, 'prefilling');
     setBadge(card.view, 'decode', state.decoding, 'decoding');
@@ -515,7 +551,7 @@
 
     var ghostBag = [];
     reconcileList(card.activeEl, queue.active, function (e) { return e.leaseId; },
-      function (e) { return cardHtml(e, 'active', 0); }, card, 'active', card.prevActive, ghostBag, null);
+      function (e) { return cardHtml(e, 'active', 0, card.view.requestColors ? card.view.requestColors.get(e.leaseId) : null); }, card, 'active', card.prevActive, ghostBag, null);
     reconcileList(card.queueEl, queue.waiters, function (e) { return e.waiterId; },
       function (e) { return cardHtml(e, 'queued', e.position); }, card, 'queue', card.prevWaiters, ghostBag, null);
 

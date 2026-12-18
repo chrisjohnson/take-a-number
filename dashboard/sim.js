@@ -243,6 +243,8 @@ export function createSimulator(options = {}) {
         cur: { tokens: 0, busyMs: 0, prefillMs: 0 },
         genAt: start,
         total: 0,
+        // per-request token series, like the daemon's ring keeps: id -> { label, tokens[BUCKETS], cur }
+        requests: new Map(),
       },
     };
   });
@@ -282,14 +284,34 @@ export function createSimulator(options = {}) {
         call.tokens += whole;
         tp.cur.tokens += whole;
         tp.total += whole;
+        if (whole > 0) requestSeries(tp, call).cur += whole;
       });
     }
     tp.cur.busyMs += busy;
     tp.cur.prefillMs += prefillMs;
   }
 
+  // The series for one call, created on its first token (history calls have no
+  // lease id yet, so they get a stable one the first time they are charged).
+  let historyCalls = 0;
+  function requestSeries(tp, call) {
+    if (call.leaseId === undefined) call.leaseId = `past-${(historyCalls += 1)}`;
+    let series = tp.requests.get(call.leaseId);
+    if (series === undefined) {
+      series = { label: call.sessionTitle || call.description || null, tokens: new Array(BUCKETS).fill(0), cur: 0 };
+      tp.requests.set(call.leaseId, series);
+    }
+    return series;
+  }
+
   function completeBucket(tp, endAt) {
     const round2 = (value) => Math.round(value * 100) / 100;
+    tp.requests.forEach((series, id) => {
+      series.tokens.shift();
+      series.tokens.push(series.cur);
+      series.cur = 0;
+      if (!series.tokens.some((n) => n > 0)) tp.requests.delete(id);
+    });
     tp.tokens.shift();
     tp.tokens.push(tp.cur.tokens);
     tp.busy.shift();
@@ -309,6 +331,7 @@ export function createSimulator(options = {}) {
       a = to - (BUCKETS + 1) * BUCKET_MS;
       tp.endAt = Math.floor(a / BUCKET_MS) * BUCKET_MS;
       tp.cur = { tokens: 0, busyMs: 0, prefillMs: 0 };
+      tp.requests.clear();
     }
     while (a < to) {
       const boundary = (Math.floor(a / BUCKET_MS) + 1) * BUCKET_MS;
@@ -466,6 +489,22 @@ export function createSimulator(options = {}) {
           prefill: queue.tp.prefill.slice(),
           open: { tokens: queue.tp.cur.tokens, elapsedMs: Math.max(0, now - queue.tp.endAt) },
           total: queue.tp.total,
+          // trimmed to the stretch that has tokens, like the daemon sends them (`from` = first bucket)
+          requests: [...queue.tp.requests]
+            .filter(([, series]) => series.cur > 0 || series.tokens.some((n) => n > 0))
+            .map(([id, series]) => {
+              const first = series.tokens.findIndex((n) => n > 0);
+              let last = series.tokens.length - 1;
+              while (last > first && series.tokens[last] === 0) last -= 1;
+              return {
+                id,
+                label: series.label,
+                live: queue.active.some((lease) => lease.leaseId === id),
+                from: first === -1 ? 0 : first,
+                tokens: first === -1 ? [] : series.tokens.slice(first, last + 1),
+                open: series.cur,
+              };
+            }),
         },
       };
     });

@@ -49,6 +49,18 @@ function wildcardToRegExp(pattern) {
   return new RegExp(`^${body}$`);
 }
 
+// What a person would call a request on the chart: the session's title, with the call
+// kind in front when it is not an ordinary chat turn (a session's title call and its
+// chat call share a title and would otherwise be indistinguishable), else the description.
+const PLAIN_KINDS = new Set(['interactive-chat', 'call', 'opencode', 'proxy']);
+function requestLabel(lease) {
+  const title = lease.sessionTitle;
+  if (typeof title === 'string' && title !== '') {
+    return typeof lease.kind === 'string' && lease.kind !== '' && !PLAIN_KINDS.has(lease.kind) ? `${lease.kind} · ${title}` : title;
+  }
+  return lease.description || null;
+}
+
 export class Queues {
   /**
    * @param {object} options
@@ -267,6 +279,14 @@ export class Queues {
   // state that actually held over it.
   #noteThroughput(bucket) {
     bucket.throughput.advance(this.now(), this.#throughputState(bucket));
+  }
+
+  // The ring's snapshot, with each request marked live while it still holds a slot
+  // (so the chart extends its line to the live edge and stops it when it ends).
+  #throughputFrame(bucket, now) {
+    const snapshot = bucket.throughput.snapshot(now, this.#throughputState(bucket));
+    snapshot.requests = snapshot.requests.map((request) => ({ ...request, live: bucket.active.has(request.id) }));
+    return snapshot;
   }
 
   #lease(queueId, fields) {
@@ -542,7 +562,7 @@ export class Queues {
         lease.decodeStartedAt = at;
       }
       lease.tokens = (lease.tokens ?? 0) + count;
-      bucket.throughput.addTokens(at, count);
+      bucket.throughput.addTokens(at, count, { id: lease.id, label: requestLabel(lease) });
       changed = true;
     }
     return changed;
@@ -733,7 +753,7 @@ export class Queues {
         active,
         waiters,
         history60: this.history(bucket.id),
-        throughput: bucket.throughput.snapshot(now, this.#throughputState(bucket)),
+        throughput: this.#throughputFrame(bucket, now),
       });
     }
     providers.sort((a, b) => a.id.localeCompare(b.id));

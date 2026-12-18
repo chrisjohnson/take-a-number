@@ -35,10 +35,10 @@ look alike on the dashboard:
 | -------------- | ------------------------------------------------------------------------------------------------------- |
 | `kind`         | the agent when opencode is doing housekeeping (`title` → `set-title`, `compaction` → `compaction`, `summary` → `summary`), otherwise the session: `subagent` if it has a `parentID`, `compaction` while `time.compacting` is set, `interactive-chat` for a normal chat session (`opencode` when none of that could be read) |
 | `session`      | `chat.headers` input `sessionID`                                                                        |
-| `sessionTitle` | `client.session.get` → `title`, control-stripped and clamped to 160. opencode's own default titles (`New session - <ISO>`, `Child session - <ISO>`) do not count as a title |
+| `sessionTitle` | `client.session.get` → `title`, control-stripped and clamped to 160. opencode's own default titles (`New session - <ISO>`, `Child session - <ISO>`) do not count as a title. **Until the session has a real title, the user's instruction stands in** (see below) |
 | `turn`         | ordinal of the current user message among the session's user messages, read from `client.session.messages` (see *Counting the turn*) |
 | `description`  | dsh's composition: `kind · turn N · “title”`, clamped to 160 chars                                       |
-| `meta`         | `{ agent }` — the opencode agent (`build`, `plan`, `general`, …), which the old generic label carried     |
+| `meta`         | `{ agent }` — the opencode agent (`build`, `plan`, `general`, …), which the old generic label carried; plus `titleFrom: 'prompt'` when `sessionTitle` is the user's instruction rather than the session's title |
 
 `provider` is deliberately **not** sent. The daemon reads `provider` on an acquire as
 an admission routing key (`queues.js` `queueFor` falls back to it) and never stores it
@@ -59,6 +59,19 @@ interactive-chat · turn 3 · “Migrate the billing schema”
 A subagent's first call reads `subagent · turn 1 · “Research index options (@general
 subagent)”`. opencode's own title call runs once, on the first user turn, while the
 session still carries its placeholder title, so it reads plain `set-title · turn 1`.
+
+### Before the session has a title
+
+opencode names a session with a model call that runs *alongside* the first turn, so the
+first call of every session is gated before any title exists (and a session that never gets
+one stays untitled). Rather than head that card with a bare process identity, the plugin
+uses what the user asked for: the first real text part of the user message the call
+answers (opencode's own `synthetic` and `ignored` parts are skipped), whitespace collapsed
+and cut to 80 characters at a word boundary. It goes in `sessionTitle` and `description` like
+a title would, and `meta.titleFrom` is `'prompt'` so anything reading the audit can tell the
+difference. The moment the session has a real title, that wins. The text comes from the same
+`session.messages` read that counts the turn, so it costs nothing extra, and only the message
+a call answers is ever turned into a snippet.
 
 ### Counting the turn
 
@@ -114,7 +127,8 @@ Options (all optional):
 | --- | --- | --- |
 | `enabled` | `true` | set `false` to load a no-op plugin |
 | `instance` | `opencode` | the client's self-identity (shown in the daemon/dashboard) |
-| `queues` | `[]` | mirror of the daemon's model→queue map; models absent here pass through with no daemon round-trip. A stale view degrades to pass-through, never to a brick. |
+| `queues` | *(omitted)* | omitted: every model is offered to the daemon, which knows its own queue map; a model it calls unmapped is left alone for `unmappedTtlMs`. An array pins the plugin's own mirror of that map instead (models absent from it pass through with no round-trip; `[]` gates nothing). A stale mirror degrades to pass-through, never to a brick. |
+| `unmappedTtlMs` | `60000` | how long a model the daemon called unmapped is skipped before the daemon is asked again (omitted-`queues` mode only) |
 | `sock` | `$TAN_SOCK`, else `/run/take-a-number/tan.sock` | daemon UDS |
 | `tcp` | `$TAN_TCP`, else `127.0.0.1:4100` | daemon TCP fallback |
 | `http` | `$TAN_HTTP` | daemon HTTP base URL — set it to reach a daemon the socket cannot (see below) |

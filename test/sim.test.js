@@ -374,3 +374,35 @@ test('a long gap between ticks (a hidden tab) does not hang or corrupt the windo
     assert.equal(tp.endAt, Math.floor((T0 + 3 * 3_600_000) / tp.bucketMs) * tp.bucketMs);
   });
 });
+
+test('a simulated queue carries per-request series shaped like the real daemon\'s, and they sum to the queue', () => {
+  const frame = simFrame(7, T0 + 60_000);
+  frame.queues.forEach((queue) => {
+    const tp = queue.throughput;
+    assert.ok(Array.isArray(tp.requests) && tp.requests.length > 0, `${queue.id}: a lived-in queue has requests in its window`);
+    tp.requests.forEach((r) => {
+      assert.deepEqual(Object.keys(r).sort(), ['from', 'id', 'label', 'live', 'open', 'tokens']);
+      assert.ok(r.from >= 0 && r.from + r.tokens.length <= tp.tokens.length, 'trimmed, and inside the window');
+      assert.ok(r.tokens.every((n) => Number.isInteger(n) && n >= 0));
+      assert.ok(r.tokens.length === 0 || (r.tokens[0] > 0 && r.tokens.at(-1) > 0), 'trimmed to the first and last token');
+    });
+    assert.equal(new Set(tp.requests.map((r) => r.id)).size, tp.requests.length, 'ids are unique');
+    for (let i = 0; i < tp.tokens.length; i += 1) {
+      assert.equal(tp.requests.reduce((sum, r) => sum + (r.tokens[i - r.from] ?? 0), 0), tp.tokens[i], `${queue.id} bucket ${i}`);
+    }
+    const live = new Set(queue.active.map((lease) => lease.leaseId));
+    tp.requests.forEach((r) => assert.equal(r.live, live.has(r.id), 'live means the lease still holds its slot'));
+  });
+});
+
+test('simulated request series keep summing to the queue as the world runs on', () => {
+  const sim = createSimulator({ seed: 11, now: T0 });
+  let frame;
+  for (let k = 1; k <= 400; k += 1) frame = sim.tick(T0 + k * 1000);
+  frame.queues.forEach((queue) => {
+    const tp = queue.throughput;
+    for (let i = 0; i < tp.tokens.length; i += 1) {
+      assert.equal(tp.requests.reduce((sum, r) => sum + (r.tokens[i - r.from] ?? 0), 0), tp.tokens[i], `${queue.id} bucket ${i}`);
+    }
+  });
+});

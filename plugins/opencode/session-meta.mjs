@@ -17,7 +17,7 @@
 // With nothing known, `describe()` returns all-null and the gate falls back to
 // the plugin's historical generic description. Fail-open is the whole point.
 
-import { bounded, cleanTitle, kindForSession, KIND } from './naming.mjs';
+import { bounded, cleanTitle, kindForSession, promptSnippet, KIND } from './naming.mjs';
 
 const DEFAULTS = {
   // Hard ceiling on how long a model call waits for naming.
@@ -62,11 +62,28 @@ function isCompacting(info) {
   return time.compacting !== undefined && time.compacting !== null;
 }
 
-function userIds(list) {
+/** The words the user typed: the first real text part (opencode's own synthetic and ignored parts are not theirs), as a snippet. */
+function userText(item) {
+  const parts = Array.isArray(item.parts) ? item.parts : [];
+  for (const part of parts) {
+    if (isObject(part) && part.type === 'text' && part.synthetic !== true && part.ignored !== true && typeof part.text === 'string') {
+      const snippet = promptSnippet(part.text);
+      if (snippet !== null) return snippet;
+    }
+  }
+  return null;
+}
+
+/**
+ * [{id, text()}] for every user message, oldest first. `text()` is the snippet of
+ * what was typed (or null), computed only for the one message a call answers: a
+ * long session full of large pasted prompts must not pay for all of them.
+ */
+function userMessages(list) {
   const out = [];
   for (const item of list) {
     const info = isObject(item) ? item.info : undefined;
-    if (isObject(info) && info.role === 'user' && typeof info.id === 'string') out.push(info.id);
+    if (isObject(info) && info.role === 'user' && typeof info.id === 'string') out.push({ id: info.id, text: () => userText(item) });
   }
   return out;
 }
@@ -120,9 +137,11 @@ export function createSessionMeta({ client, now = Date.now, ...options } = {}) {
         parentID: null,
         compacting: false,
         turn: null,
+        prompt: null,
         turnAt: null,
         turnFailAt: null,
         turnByMessage: new Map(),
+        promptByMessage: new Map(),
         turnJobs: new Map(),
       };
       cache.set(sessionID, entry);
@@ -171,33 +190,37 @@ export function createSessionMeta({ client, now = Date.now, ...options } = {}) {
   }
 
   /**
-   * The user-message ids of a session, complete or nothing. opencode's
-   * `session.messages` takes only `limit` and returns the TAIL of the history
-   * (there is no `before`/cursor parameter), so a full window means older
-   * messages were left out and an ordinal counted inside it would be wrong.
-   * In that case the whole history is read once — still under the same ceiling
-   * and abort — and the result is cached per user message, so it is not a
-   * per-call cost.
+   * The user messages of a session (id + a snippet of what was typed), complete
+   * or nothing. opencode's `session.messages` takes only `limit` and returns the
+   * TAIL of the history (there is no `before`/cursor parameter), so a full window
+   * means older messages were left out and an ordinal counted inside it would be
+   * wrong. In that case the whole history is read once — still under the same
+   * ceiling and abort — and the result is cached per user message, so it is not
+   * a per-call cost.
    */
-  async function userMessageIds(sessionID, signal) {
+  async function userMessageList(sessionID, signal) {
     const window = unwrap(
       await api.messages(withSignal({ path: { id: sessionID }, query: { limit: cfg.messagesLimit } }, signal)),
     );
     if (!Array.isArray(window)) throw new Error('session.messages returned no list');
-    if (window.length < cfg.messagesLimit) return userIds(window);
+    if (window.length < cfg.messagesLimit) return userMessages(window);
     const full = unwrap(await api.messages(withSignal({ path: { id: sessionID } }, signal)));
     if (!Array.isArray(full)) throw new Error('session.messages returned no full history');
-    return userIds(full);
+    return userMessages(full);
   }
 
-  function rememberTurn(entry, messageID, turn) {
+  function rememberTurn(entry, messageID, turn, prompt) {
     entry.turn = turn;
+    entry.prompt = prompt;
     entry.turnAt = now();
     entry.turnFailAt = null;
     if (messageID === undefined || messageID === null) return;
     entry.turnByMessage.set(messageID, turn);
+    entry.promptByMessage.set(messageID, prompt);
     while (entry.turnByMessage.size > cfg.turnCacheSize) {
-      entry.turnByMessage.delete(entry.turnByMessage.keys().next().value);
+      const oldest = entry.turnByMessage.keys().next().value;
+      entry.turnByMessage.delete(oldest);
+      entry.promptByMessage.delete(oldest);
     }
   }
 
@@ -207,12 +230,12 @@ export function createSessionMeta({ client, now = Date.now, ...options } = {}) {
     const running = entry.turnJobs.get(key);
     if (running !== undefined) return running;
     const job = (async () => {
-      const users = await userMessageIds(sessionID, signal);
+      const users = await userMessageList(sessionID, signal);
       // A message id that is not in the history (not persisted yet, or unknown)
       // yields no turn — never a plausible-looking guess.
-      const turn = key === null ? users.length : users.indexOf(key) + 1;
+      const turn = key === null ? users.length : users.findIndex((user) => user.id === key) + 1;
       if (!(Number.isInteger(turn) && turn >= 1)) throw new Error('no user turn found');
-      rememberTurn(entry, key, turn);
+      rememberTurn(entry, key, turn, users[turn - 1].text());
     })()
       .catch(() => {
         entry.turnFailAt = now();
@@ -228,10 +251,12 @@ export function createSessionMeta({ client, now = Date.now, ...options } = {}) {
    * Naming for one outgoing call. Never rejects, never slower than `timeoutMs`,
    * and honours the caller's `signal` so the gate can cancel the lookups it is
    * no longer willing to wait for.
-   * @returns {Promise<{kind:string, sessionTitle:string|null, turn:number|null}>}
+   * @returns {Promise<{kind:string, sessionTitle:string|null, turn:number|null, prompt:string|null}>}
+   *   `prompt` is a snippet of the user message this call answers, for naming a call
+   *   whose session has no title yet.
    */
   async function describe({ sessionID, messageID, signal } = {}) {
-    const unknown = { kind: KIND.unknown, sessionTitle: null, turn: null };
+    const unknown = { kind: KIND.unknown, sessionTitle: null, turn: null, prompt: null };
     if (typeof sessionID !== 'string' || sessionID === '' || (!canGet && !canCount)) return unknown;
     const entry = entryFor(sessionID);
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -251,6 +276,7 @@ export function createSessionMeta({ client, now = Date.now, ...options } = {}) {
       kind: kindForSession({ known: entry.known, parentID: entry.parentID, compacting: entry.compacting }),
       sessionTitle: entry.title,
       turn: keyed ? entry.turnByMessage.get(messageID) ?? null : entry.turn,
+      prompt: keyed ? entry.promptByMessage.get(messageID) ?? null : entry.prompt,
     };
   }
 

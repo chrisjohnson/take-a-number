@@ -4,7 +4,7 @@
 // machine).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ThroughputRing, BUCKET_MS, BUCKETS } from '../daemon/lib/throughput.js';
+import { ThroughputRing, BUCKET_MS, BUCKETS, MAX_REQUEST_SERIES } from '../daemon/lib/throughput.js';
 import { Queues } from '../daemon/lib/queues.js';
 
 const T0 = 1_700_000_000_000; // a multiple of 500, so buckets line up with T0 + n*500
@@ -185,4 +185,175 @@ test('a promoted waiter starts with a clean slate (no inherited phase or tokens)
   assert.ok(promoted);
   assert.equal(promoted.phase, null);
   assert.equal(promoted.tokens, 0);
+});
+
+// --- per-request series ---------------------------------------------------------------
+
+/** A request's series expanded back onto the whole window (what a client does). */
+const expand = (r) => {
+  const out = new Array(BUCKETS).fill(0);
+  r.tokens.forEach((n, k) => { out[r.from + k] = n; });
+  return out;
+};
+
+test('tokens reported with a request id also land on that request\'s own series', () => {
+  const ring = new ThroughputRing();
+  ring.advance(T0, idle);
+  ring.addTokens(T0 + 100, 6, { id: 'a', label: 'Fix the deploy script' });
+  ring.addTokens(T0 + 150, 4, { id: 'b' });
+  ring.addTokens(T0 + 700, 3, { id: 'a' });
+  ring.addTokens(T0 + 720, 2); // no request id: aggregate only
+  const snap = ring.snapshot(T0 + 1200, idle);
+  assert.deepEqual(snap.tokens.slice(-2), [10, 5], 'the aggregate is every token, attributed or not');
+  assert.deepEqual(snap.requests.map((r) => r.id), ['a', 'b'], 'first-seen order');
+  const [a, b] = snap.requests;
+  assert.equal(a.label, 'Fix the deploy script');
+  assert.equal(b.label, null);
+  assert.deepEqual(expand(a).slice(-2), [6, 3]);
+  assert.deepEqual(expand(b).slice(-2), [4, 0]);
+  assert.equal(snap.total, 15);
+});
+
+test('a request\'s series is trimmed to the stretch that has tokens, with an offset into the window', () => {
+  const ring = new ThroughputRing();
+  ring.advance(T0, idle);
+  ring.addTokens(T0 + 100, 5, { id: 'a' }); // bucket 0
+  ring.addTokens(T0 + 1600, 7, { id: 'a' }); // bucket 3 (a stall of two buckets between)
+  const snap = ring.snapshot(T0 + 5000, idle); // ten buckets later; the window is BUCKETS wide
+  const [a] = snap.requests;
+  assert.deepEqual(a.tokens, [5, 0, 0, 7], 'zeros inside the span are real (a stall); none outside it');
+  assert.equal(a.from, BUCKETS - 10, 'tokens[0] is the bucket that is 10 from the newest edge');
+  assert.equal(snap.tokens[a.from], 5);
+  assert.equal(snap.tokens[a.from + 3], 7);
+});
+
+test('a request with tokens only in the open bucket has an empty series and its `open` count', () => {
+  const ring = new ThroughputRing();
+  ring.advance(T0, idle);
+  ring.addTokens(T0 + 10, 5, { id: 'a' });
+  const [a] = ring.snapshot(T0 + 100, idle).requests;
+  assert.deepEqual([a.from, a.tokens, a.open], [0, [], 5]);
+});
+
+test('the open bucket\'s share of a request rides in `open`, and the series sum to the aggregate', () => {
+  const ring = new ThroughputRing();
+  ring.advance(T0, idle);
+  ring.addTokens(T0 + 10, 5, { id: 'a' });
+  ring.addTokens(T0 + 20, 8, { id: 'b' });
+  ring.addTokens(T0 + 600, 2, { id: 'a' });
+  ring.addTokens(T0 + 620, 3, { id: 'b' });
+  const snap = ring.snapshot(T0 + 700, idle);
+  assert.deepEqual(snap.requests.map((r) => r.open), [2, 3]);
+  assert.equal(snap.open.tokens, 5);
+  for (let i = 0; i < BUCKETS; i += 1) {
+    assert.equal(snap.requests.reduce((sum, r) => sum + expand(r)[i], 0), snap.tokens[i], `bucket ${i}`);
+  }
+});
+
+test('a request that left the window is forgotten, and its slot is not reused by a stale series', () => {
+  const ring = new ThroughputRing();
+  ring.advance(T0, idle);
+  ring.addTokens(T0, 9, { id: 'old' });
+  let snap = ring.snapshot(T0 + 60_000, idle);
+  assert.deepEqual(snap.requests.map((r) => r.id), ['old'], 'still inside the two minutes');
+  snap = ring.snapshot(T0 + 10 * 60_000, idle);
+  assert.deepEqual(snap.requests, []);
+  ring.addTokens(T0 + 10 * 60_000, 1, { id: 'new' });
+  snap = ring.snapshot(T0 + 10 * 60_000 + 600, idle);
+  assert.deepEqual(snap.requests.map((r) => [r.id, r.tokens.reduce((a, b) => a + b, 0)]), [['new', 1]]);
+});
+
+test('rolled buckets are zeroed on every request series, not just the aggregate', () => {
+  const ring = new ThroughputRing();
+  ring.advance(T0, idle);
+  ring.addTokens(T0 + 100, 4, { id: 'a' });
+  // keep the request alive past a full lap of the ring slot it used
+  for (let k = 1; k <= BUCKETS; k += 1) ring.addTokens(T0 + k * BUCKET_MS + 50, 1, { id: 'a' });
+  const snap = ring.snapshot(T0 + (BUCKETS + 1) * BUCKET_MS + 10, idle);
+  const [a] = snap.requests;
+  assert.ok(expand(a).every((n) => n === 1), 'the 4 from the first lap is gone; every slot holds only its own lap');
+  assert.deepEqual(snap.tokens, expand(a));
+});
+
+test('only the most recent MAX_REQUEST_SERIES requests keep a series, never fewer tokens in the aggregate', () => {
+  const ring = new ThroughputRing();
+  ring.advance(T0, idle);
+  for (let i = 0; i < MAX_REQUEST_SERIES + 4; i += 1) ring.addTokens(T0 + i, 1, { id: `r${i}` });
+  const snap = ring.snapshot(T0 + 600, idle);
+  assert.equal(snap.requests.length, MAX_REQUEST_SERIES);
+  assert.equal(snap.requests[0].id, 'r4', 'the quietest were dropped');
+  assert.equal(snap.tokens.at(-1), MAX_REQUEST_SERIES + 4);
+});
+
+test('a busy two minutes of short calls keeps every one of them (this is what an agent harness does)', () => {
+  const ring = new ThroughputRing();
+  ring.advance(T0, idle);
+  // 40 short requests, one every 2.5 s: ~100 s, each a handful of buckets
+  for (let r = 0; r < 40; r += 1) {
+    for (let k = 0; k < 6; k += 1) ring.addTokens(T0 + r * 2500 + k * 400, 3, { id: `r${r}` });
+  }
+  const snap = ring.snapshot(T0 + 40 * 2500 + 2000, idle);
+  assert.equal(snap.requests.length, 40);
+  const wire = JSON.stringify(snap.requests).length;
+  assert.ok(wire < 40 * 200, `trimmed series are small on the wire (${wire} bytes for 40 requests)`);
+});
+
+test('a malformed request is ignored for attribution but still counted', () => {
+  const ring = new ThroughputRing();
+  ring.advance(T0, idle);
+  ring.addTokens(T0, 2, { id: 7 });
+  ring.addTokens(T0, 2, { id: '' });
+  ring.addTokens(T0, 2, null);
+  ring.addTokens(T0, 0, { id: 'zero' });
+  const snap = ring.snapshot(T0 + 600, idle);
+  assert.deepEqual(snap.requests, []);
+  assert.equal(snap.tokens.at(-1), 6);
+});
+
+test('a label is trimmed, clamped, and kept from the first report', () => {
+  const ring = new ThroughputRing();
+  ring.advance(T0, idle);
+  ring.addTokens(T0, 1, { id: 'a', label: `  ${'x'.repeat(500)}  ` });
+  ring.addTokens(T0, 1, { id: 'a', label: 'changed later' });
+  assert.equal(ring.snapshot(T0 + 600, idle).requests[0].label, 'x'.repeat(80));
+});
+
+test('Queues: each concurrent lease gets its own series, labelled, live while it holds its slot', () => {
+  const { queues, at } = world();
+  const one = queues.acquire({ identityId: 'i1', model: 'small-dense', sessionTitle: 'Fix the deploy script', kind: 'interactive-chat', description: 'interactive-chat · turn 2' }).lease;
+  const two = queues.acquire({ identityId: 'i2', model: 'small-dense', description: 'proxy · small-dense' }).lease;
+  at(1000);
+  queues.progress(one.id, { tokens: 10 });
+  queues.progress(two.id, { tokens: 4 });
+  at(1500);
+  queues.progress(one.id, { tokens: 6 });
+  queues.release(two.id);
+  at(2000);
+  const { requests } = gpuA(queues).throughput;
+  assert.deepEqual(requests.map((r) => [r.id, r.label, r.live]), [
+    [one.id, 'Fix the deploy script', true],
+    [two.id, 'proxy · small-dense', false],
+  ], 'the title wins over the description; a released lease stays drawable but is no longer live');
+  assert.deepEqual(expand(requests[0]).slice(-2), [10, 6]);
+  assert.deepEqual(expand(requests[1]).slice(-2), [4, 0]);
+});
+
+test('Queues: a session\'s title call and its chat call are told apart on the chart', () => {
+  const { queues, at } = world();
+  const title = { identityId: 'i1', model: 'small-dense', sessionTitle: 'Fix the deploy script' };
+  const chat = queues.acquire({ ...title, kind: 'interactive-chat' }).lease;
+  const named = queues.acquire({ ...title, kind: 'set-title' }).lease;
+  at(1000);
+  queues.progress(chat.id, { tokens: 3 });
+  queues.progress(named.id, { tokens: 3 });
+  at(1500);
+  assert.deepEqual(gpuA(queues).throughput.requests.map((r) => r.label), ['Fix the deploy script', 'set-title · Fix the deploy script']);
+});
+
+test('Queues: a lease on an unmapped model reports nothing, so no series appears', () => {
+  const { queues, at } = world();
+  const lease = queues.acquire({ identityId: 'i1', model: 'no-such-model' }).lease;
+  at(500);
+  assert.equal(queues.progress(lease.id, { tokens: 3 }), false);
+  assert.deepEqual(gpuA(queues).throughput.requests, []);
 });

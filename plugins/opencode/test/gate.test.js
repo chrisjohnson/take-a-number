@@ -358,3 +358,120 @@ test('waiter cancelled externally passes through', async () => {
   assert.deepEqual(await gate({ model: 'big-moe' }), {});
   assert.equal(tan.calls.cancel.length, 0);
 });
+
+// --- discovery: no `queues` option means "ask the daemon" ------------------------------
+
+test('without a queues option every model is offered to the daemon (it knows its own map)', async () => {
+  const { tan, gate } = make({}, { queues: undefined });
+  const headers = await gate({ model: 'anything-at-all', sessionID: 's1', agent: 'build' });
+  assert.deepEqual(headers, { 'x-tan-client': 'oc', 'x-tan-claim': 'tok-1' });
+  assert.equal(tan.calls.acquire.length, 1);
+  assert.equal(tan.calls.acquire[0].model, 'anything-at-all');
+});
+
+test('an explicit empty queues array still gates nothing (the old, pinned behaviour)', async () => {
+  const { tan, gate } = make({}, { queues: [] });
+  assert.deepEqual(await gate({ model: 'big-moe' }), {});
+  assert.equal(tan.calls.acquire.length, 0);
+});
+
+test('discovery: a model the daemon calls unlimited is left alone for the TTL, then asked about again', async () => {
+  let t = 1000;
+  const { tan, gate } = make(
+    { acquire: () => ({ status: 'unlimited', leaseId: 'U1', queue: null }) },
+    { queues: undefined, now: () => t, unmappedTtlMs: 60_000 },
+  );
+  assert.deepEqual(await gate({ model: 'cloud-model' }), {});
+  assert.equal(tan.calls.acquire.length, 1);
+  assert.deepEqual(tan.calls.release, ['U1'], 'the synthetic lease is still released at once');
+  t += 59_000;
+  assert.deepEqual(await gate({ model: 'cloud-model' }), {});
+  assert.equal(tan.calls.acquire.length, 1, 'inside the TTL: no round-trip');
+  t += 2_000;
+  await gate({ model: 'cloud-model' });
+  assert.equal(tan.calls.acquire.length, 2, 'after the TTL the daemon is asked again (its map may have changed)');
+});
+
+test('discovery: one unmapped model does not stop a mapped one from being gated', async () => {
+  const { tan, gate } = make(
+    { acquire: (f) => (f.model === 'cloud-model' ? { status: 'unlimited', leaseId: 'U1', queue: null } : { status: 'granted', leaseId: 'L1', queue: 'apu', claimToken: 'tok-1' }) },
+    { queues: undefined },
+  );
+  await gate({ model: 'cloud-model' });
+  assert.deepEqual(await gate({ model: 'big-moe' }), { 'x-tan-client': 'oc', 'x-tan-claim': 'tok-1' });
+  assert.equal(tan.calls.acquire.length, 2);
+});
+
+test('discovery: a daemon in reject mode is asked once per TTL, and every call still fails open', async () => {
+  const err = new Error('no queue for model');
+  err.code = 'UNMAPPED_REJECTED';
+  const { tan, gate } = make({ acquire: () => { throw err; } }, { queues: undefined });
+  assert.deepEqual(await gate({ model: 'cloud-model' }), {});
+  assert.deepEqual(await gate({ model: 'cloud-model' }), {});
+  assert.equal(tan.calls.acquire.length, 1);
+});
+
+test('discovery: a transient refusal (queue full) is NOT remembered as "unmapped"', async () => {
+  const err = new Error('queue is full');
+  err.code = 'QUEUE_FULL';
+  const { tan, gate } = make({ acquire: () => { throw err; } }, { queues: undefined });
+  await gate({ model: 'big-moe' });
+  await gate({ model: 'big-moe' });
+  assert.equal(tan.calls.acquire.length, 2);
+});
+
+test('discovery: the unmapped memory is bounded', async () => {
+  const { tan, gate } = make({ acquire: () => ({ status: 'unlimited', leaseId: 'U', queue: null }) }, { queues: undefined });
+  for (let i = 0; i < 400; i += 1) await gate({ model: `m${i}` });
+  // the first model was evicted from the 256-entry memory, so it is asked about again
+  const before = tan.calls.acquire.length;
+  await gate({ model: 'm0' });
+  assert.equal(tan.calls.acquire.length, before + 1);
+  await gate({ model: 'm399' });
+  assert.equal(tan.calls.acquire.length, before + 1, 'a recent one is still remembered');
+});
+
+// --- the instruction stands in for a title the session does not have yet -------------------
+
+const describing = (meta) => ({ describe: async () => meta });
+
+test('no session title yet: the user\'s instruction heads the card, and says where it came from', async () => {
+  const { tan, gate } = make({}, describing({ kind: 'interactive-chat', sessionTitle: null, turn: 1, prompt: 'Fix the deploy script' }));
+  await gate({ model: 'big-moe', sessionID: 'ses_1', agent: 'build', messageID: 'm1' });
+  const sent = tan.calls.acquire[0];
+  assert.equal(sent.sessionTitle, 'Fix the deploy script');
+  assert.equal(sent.description, 'interactive-chat · turn 1 · “Fix the deploy script”');
+  assert.deepEqual(sent.meta, { agent: 'build', titleFrom: 'prompt' });
+});
+
+test('a real session title always wins over the instruction', async () => {
+  const { tan, gate } = make({}, describing({ kind: 'interactive-chat', sessionTitle: 'Migrate billing schema', turn: 3, prompt: 'and now the indexes' }));
+  await gate({ model: 'big-moe', sessionID: 'ses_1', agent: 'build', messageID: 'm1' });
+  const sent = tan.calls.acquire[0];
+  assert.equal(sent.sessionTitle, 'Migrate billing schema');
+  assert.deepEqual(sent.meta, { agent: 'build' }, 'nothing to flag: the title is the session\'s own');
+});
+
+test('the housekeeping title call is named by the same instruction', async () => {
+  const { tan, gate } = make({}, describing({ kind: 'interactive-chat', sessionTitle: null, turn: 1, prompt: 'Fix the deploy script' }));
+  await gate({ model: 'big-moe', sessionID: 'ses_1', agent: 'title', messageID: 'm1' });
+  assert.equal(tan.calls.acquire[0].description, 'set-title · turn 1 · “Fix the deploy script”');
+});
+
+test('an injected prompt is re-sanitised: control characters and length never reach the wire', async () => {
+  const { tan, gate } = make({}, describing({ kind: 'interactive-chat', sessionTitle: null, turn: 1, prompt: `line one\nline two\u0000${'x'.repeat(5000)}` }));
+  await gate({ model: 'big-moe', sessionID: 'ses_1', messageID: 'm1' });
+  const sent = tan.calls.acquire[0];
+  assert.ok(sent.sessionTitle.length <= 80);
+  assert.doesNotMatch(sent.sessionTitle, /[\u0000-\u001f]/);
+  assert.ok(sent.description.length <= 160);
+});
+
+test('no prompt and no title leaves the generic card exactly as before', async () => {
+  const { tan, gate } = make({}, describing({ kind: 'opencode', sessionTitle: null, turn: null, prompt: null }));
+  await gate({ model: 'big-moe', sessionID: 'ses_1', agent: 'build' });
+  const sent = tan.calls.acquire[0];
+  assert.equal(sent.description, 'opencode · build');
+  assert.equal('sessionTitle' in sent, false);
+  assert.deepEqual(sent.meta, { agent: 'build' });
+});

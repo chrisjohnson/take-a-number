@@ -68,13 +68,14 @@ test('no client at all: everything unknown, nothing thrown', async () => {
     kind: 'opencode',
     sessionTitle: null,
     turn: null,
+    prompt: null,
   });
 });
 
 test('no session id: unknown without touching the client', async () => {
   const { client, calls } = makeClient();
   const meta = createSessionMeta({ client });
-  assert.deepEqual(await meta.describe({}), { kind: 'opencode', sessionTitle: null, turn: null });
+  assert.deepEqual(await meta.describe({}), { kind: 'opencode', sessionTitle: null, turn: null, prompt: null });
   assert.equal(calls.get, 0);
   assert.equal(calls.messages, 0);
 });
@@ -89,6 +90,7 @@ test('title and turn come from opencode’s own session data', async () => {
     kind: 'interactive-chat',
     sessionTitle: 'Fix the deploy script',
     turn: 6,
+    prompt: null,
   });
 });
 
@@ -157,11 +159,13 @@ test('a failed lookup is simply unknown (and is not retried instantly)', async (
     kind: 'opencode',
     sessionTitle: null,
     turn: null,
+    prompt: null,
   });
   assert.deepEqual(await meta.describe({ sessionID: 'ses_1', messageID: 'msg_1' }), {
     kind: 'opencode',
     sessionTitle: null,
     turn: null,
+    prompt: null,
   });
   assert.equal(calls.get, 1, 'the retry cooldown held');
   assert.equal(calls.messages, 1);
@@ -174,6 +178,7 @@ test('malformed responses are ignored', async () => {
     kind: 'opencode',
     sessionTitle: null,
     turn: null,
+    prompt: null,
   });
 });
 
@@ -185,7 +190,7 @@ test('a slow server costs at most timeoutMs, then the cache (empty) is used', as
   const elapsed = Date.now() - started;
   assert.ok(elapsed < 1_000, `bounded by the ceiling, took ${elapsed}ms`);
   assert.ok(elapsed >= 30, 'it really waited for the ceiling');
-  assert.deepEqual(out, { kind: 'opencode', sessionTitle: null, turn: null });
+  assert.deepEqual(out, { kind: 'opencode', sessionTitle: null, turn: null, prompt: null });
 });
 
 test('a timed-out lookup is aborted', async () => {
@@ -395,5 +400,70 @@ test('a client without a session namespace is inert', async () => {
     kind: 'opencode',
     sessionTitle: null,
     turn: null,
+    prompt: null,
   });
+});
+
+// --- the user's instruction, for a call whose session has no title yet --------------------
+
+const withText = (id, ...texts) => ({ info: { role: 'user', id }, parts: texts.map((text) => (typeof text === 'string' ? { type: 'text', text } : text)) });
+
+test('the prompt is a snippet of the user message this call answers', async () => {
+  const { client } = makeClient({
+    session: { id: 'ses_1', title: 'New session - 2026-12-18T01:02:03.004Z' },
+    messages: [withText('msg_1', 'Fix the deploy script'), { info: { role: 'assistant', id: 'msg_a' } }, withText('msg_2', 'now   add\n\na dry-run flag')],
+  });
+  const meta = createSessionMeta({ client });
+  const first = await meta.describe({ sessionID: 'ses_1', messageID: 'msg_1' });
+  assert.equal(first.prompt, 'Fix the deploy script');
+  const second = await meta.describe({ sessionID: 'ses_1', messageID: 'msg_2' });
+  assert.equal(second.prompt, 'now add a dry-run flag', 'whitespace and newlines collapse');
+  assert.equal(second.sessionTitle, null, 'a placeholder title is still no title; the prompt is separate');
+});
+
+test('synthetic and ignored text parts are not what the user said', async () => {
+  const { client } = makeClient({
+    messages: [withText('msg_1', { type: 'text', text: 'Called the Read tool with the following input', synthetic: true }, { type: 'text', text: 'hidden', ignored: true }, { type: 'file', url: 'file:///x' }, 'Summarize this file')],
+  });
+  const meta = createSessionMeta({ client });
+  assert.equal((await meta.describe({ sessionID: 'ses_1', messageID: 'msg_1' })).prompt, 'Summarize this file');
+});
+
+test('a message with no text (an attachment only) has no prompt, and that is fine', async () => {
+  const { client } = makeClient({ messages: [{ info: { role: 'user', id: 'msg_1' }, parts: [{ type: 'file', url: 'file:///x' }] }] });
+  const meta = createSessionMeta({ client });
+  const out = await meta.describe({ sessionID: 'ses_1', messageID: 'msg_1' });
+  assert.equal(out.prompt, null);
+  assert.equal(out.turn, 1);
+});
+
+test('a long instruction is cut at a word, once, to the snippet length', async () => {
+  const long = 'please '.repeat(60).trim();
+  const { client } = makeClient({ messages: [withText('msg_1', long)] });
+  const meta = createSessionMeta({ client });
+  const { prompt } = await meta.describe({ sessionID: 'ses_1', messageID: 'msg_1' });
+  assert.ok(prompt.length <= 80, `${prompt.length}`);
+  assert.ok(prompt.endsWith('please…'), prompt);
+});
+
+test('the prompt is cached with the turn: one user message, one lookup', async () => {
+  const { client, calls } = makeClient({ messages: [withText('msg_1', 'Fix the deploy script')] });
+  const meta = createSessionMeta({ client });
+  await meta.describe({ sessionID: 'ses_1', messageID: 'msg_1' });
+  const again = await meta.describe({ sessionID: 'ses_1', messageID: 'msg_1' });
+  assert.equal(again.prompt, 'Fix the deploy script');
+  assert.equal(calls.messages, 1);
+});
+
+test('without a message id the prompt is the latest user message', async () => {
+  const { client } = makeClient({ messages: [withText('msg_1', 'first thing'), withText('msg_2', 'second thing')] });
+  const meta = createSessionMeta({ client });
+  const out = await meta.describe({ sessionID: 'ses_1' });
+  assert.deepEqual([out.turn, out.prompt], [2, 'second thing']);
+});
+
+test('prompts are evicted with their turns, so the per-session cache stays bounded', async () => {
+  const { client } = makeClient({ messages: Array.from({ length: 8 }, (_, i) => withText(`msg_${i + 1}`, `ask ${i + 1}`)) });
+  const meta = createSessionMeta({ client, turnCacheSize: 2 });
+  for (let i = 1; i <= 8; i += 1) assert.equal((await meta.describe({ sessionID: 'ses_1', messageID: `msg_${i}` })).prompt, `ask ${i}`);
 });
