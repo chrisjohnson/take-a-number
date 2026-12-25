@@ -85,6 +85,38 @@ a queue). The status snapshot (`status` request, `/api/status`, the event stream
 the configured routers (`id`, `models`, `policy`) so dashboards and API consumers can see
 them.
 
+### How the choice is made
+
+When an `acquire` arrives with a router's `id` as its `model`, the daemon decides which
+concrete candidate serves the call **before admission** — the lease (and any FIFO wait)
+lands on the chosen candidate's queue, so the concrete hardware limits still apply. The
+lease keeps the requested alias verbatim as its `model`; the candidate rides alongside as
+`chosenModel`, which grant-bearing responses carry (see
+[protocol.md](protocol.md#routers)).
+
+1. **Affinity.** The acquire's `session` metadata is the affinity key: a session routed
+   within `ttlMinutes` (or the candidate's `ttlPerModel` override) keeps its candidate
+   (`reason: "affinity"`). No session → no affinity, the decision is made fresh.
+2. **`fixed`** always picks the first candidate (`reason: "fixed"`).
+3. **`alternate`** walks the candidates: a persisted parity counter flips per decision,
+   and among the candidates whose queue currently has a free slot (active leases < limit;
+   an unlimited queue always has one) the candidate at the parity position is chosen
+   (`reason: "alternate"`).
+4. **Fallback.** When *no* candidate has a free slot, the candidate whose queue has the
+   fewest waiters is chosen (`reason: "queue"`) — normal FIFO admission then queues it.
+
+Every decision is audited as a `routed` event with a `slotsFree` snapshot of the candidate
+queues at decision time (schema in [protocol.md](protocol.md#routers)).
+
+**Fail-open.** The router is never a reason a call fails: any error inside the decision
+degrades the request to its unmapped handling (the configured `unmapped` policy) and is
+audited with reason `router_error`.
+
+The decision state — session affinity and the alternation parity — persists to a small
+JSON file (`--router-state`, default `<audit-dir>/router-state.json`): loaded at startup,
+written debounced on change and flushed on shutdown. A missing or corrupt file starts
+empty (affinity and parity reset); it is an optimisation, never a dependency.
+
 The **Limits** dialog on the dashboard (and the `set-limits` protocol request) changes
 limits, the unmapped policy, the queue bound and the routers live, and writes them back to this file
 so they survive a restart. If the file is read-only the change still applies until the
@@ -107,6 +139,7 @@ actually send (for LiteLLM that is the `model_name`, not the underlying provider
 | `--dashboard DIR` | `TAN_DASHBOARD` | `<repo>/dashboard` | static dashboard files |
 | `--auth-token T` | `TAN_AUTH_TOKEN` | *(empty: open)* | require the token on `/api/*` (as `?token=` or `Authorization: Bearer`) |
 | `--max-http-sessions N` | `TAN_MAX_HTTP_SESSIONS` | `128` | live HTTP lease sessions before `/api/lease/open` answers 429; `0` = no bound |
+| `--router-state PATH` | `TAN_ROUTER_STATE` | `<audit-dir>/router-state.json` | the [routers](#how-the-choice-is-made) decision state (session affinity + alternation parity); missing or corrupt starts empty |
 | `--allow-non-loopback` | `TAN_ALLOW_NON_LOOPBACK=1` | off | permit a non-loopback `--tcp`; containers only |
 | `--check` | | | validate the config and exit |
 | `--version` / `--help` | | | |
