@@ -61,6 +61,15 @@ Flags and environment variables: [configuration](configuration.md#proxy).
   header rides to the daemon as the acquire's `session` metadata, which is what session
   affinity keys on (it is stripped before forwarding, like the other `x-tan-*` headers). A
   router failure never fails the call: the request degrades to its unmapped handling.
+- **Conversation fingerprint.** Most traffic arrives non-compliant — no `session` metadata —
+  and a conversation that flips between candidate models every turn breaks the session-lock
+  contract. So when no `x-tan-session` header is present and the (already-buffered) JSON body
+  carries a `messages` array, the proxy derives a key in that same parse pass:
+  `session = "conv-" + sha256(<first user message text, text parts only>).slice(0, 16)`.
+  Every turn of a conversation carries the same first user message → the same key → the
+  daemon's affinity keeps the conversation on one candidate; different conversations differ.
+  Compliant clients that send `session` themselves are untouched, and a body without a user
+  message gets no key (each call decides fresh).
 - **Fail-open.** Daemon unreachable → forward without queueing (logged).
 - **Abort.** A client that goes away while queued cancels its waiter. While forwarding, the
   upstream leg is destroyed and the lease released.

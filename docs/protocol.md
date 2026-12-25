@@ -44,7 +44,7 @@ Responses are `{ id, ok: true, ...fields }`; errors are `{ id, ok: false, error:
 | `model` | selects the queue |
 | `kind` | open string, e.g. `interactive-chat`, `set-title`, `compaction`, `subagent`, `judge`, `generate`, `image-gen`, `call` |
 | `description` | free text, clamped to 160 characters, e.g. `interactive-chat · turn 7 · "Fix the deploy script"` |
-| `session`, `sessionTitle`, `turn` | which conversation the call belongs to |
+| `session`, `sessionTitle`, `turn` | which conversation the call belongs to. `session` may be proxy-derived for a caller that presents none: a `conv-` fingerprint of the conversation's first user message, so routed conversations keep their candidate across turns (see [proxy.md](proxy.md#behaviour)). |
 | `modality` | `text` · `image` · `embedding` · `other` |
 | `meta` | free-form object |
 
