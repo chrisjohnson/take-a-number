@@ -144,7 +144,8 @@ function loadConfig(path) {
 
 const config = loadConfig(args.config);
 if (args.check) {
-  process.stdout.write(`${args.config}: ok (${config.queues.length} queue${config.queues.length === 1 ? '' : 's'})\n`);
+  const routers = config.routers.length === 0 ? '' : `, ${config.routers.length} router${config.routers.length === 1 ? '' : 's'}`;
+  process.stdout.write(`${args.config}: ok (${config.queues.length} queue${config.queues.length === 1 ? '' : 's'}${routers})\n`);
   process.exit(0);
 }
 
@@ -158,6 +159,7 @@ const queues = new Queues({
   queues: config.queues,
   unmapped: config.unmapped,
   queueLimit: config.queueLimit,
+  routers: config.routers,
 });
 const feed = new EventFeed();
 feed.setFrameBuilder(() => ({ type: 'status', asOf: Date.now(), uptimeMs: uptimeMs(), version: VERSION, ...queues.snapshot() }));
@@ -208,14 +210,10 @@ grantSweep.unref();
 // attempt rather than swallowed silently.
 const persistConfig = () => {
   const snapshot = {
-    queues: [...queues.buckets.values()].map((bucket) => ({
-      id: bucket.id,
-      limit: bucket.limit,
-      ...(bucket.title ? { title: bucket.title } : {}),
-      models: [...queues.modelQueue.entries()].filter(([, queueId]) => queueId === bucket.id).map(([model]) => model),
-    })),
+    queues: queues.entries(),
     unmapped: queues.unmapped,
     queueLimit: queues.queueLimit,
+    routers: queues.routers,
   };
   try {
     mkdirSync(dirname(args.config), { recursive: true });

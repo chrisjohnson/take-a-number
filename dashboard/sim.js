@@ -543,6 +543,7 @@ export function createSimulator(options = {}) {
       settings: { unmapped: 'unlimited', queueLimit: 1000 },
       queues: providers,
       identities: identityRows,
+      routers: [], // the simulated world has no model aliases; the daemon's frame carries the configured ones
     };
   }
 

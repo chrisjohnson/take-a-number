@@ -5,6 +5,8 @@
 
 import { randomUUID } from 'node:crypto';
 
+import { normalizeRouters } from './config.js';
+
 const MAX_FRAME = 64 * 1024;
 const COALESCE_MS = 150;
 const KEEPALIVE_MS = 15000;
@@ -338,12 +340,18 @@ export function handleConnection(socket, deps, initialData) {
           return;
         }
         case 'set-limits': {
-          const { queues: nextQueues, queueLimit, unmapped } = msg;
+          const { queues: nextQueues, queueLimit, unmapped, routers } = msg;
           if (!Array.isArray(nextQueues)) return fail(id, 'BAD_REQUEST', 'set-limits needs a queues array');
           try {
             queues.configure(nextQueues.map((entry) => ({ ...entry, limit: entry.unlimited === true ? Infinity : entry.limit })));
             if (Number.isInteger(queueLimit) && queueLimit >= 1) queues.queueLimit = queueLimit;
             if (unmapped === 'unlimited' || unmapped === 'reject') queues.unmapped = unmapped;
+            // Routers omitted = keep the ones already configured (the same
+            // semantics a queue entry's omitted models/title have).
+            if (routers !== undefined) {
+              const { routers: normalized } = normalizeRouters(routers, queues.entries());
+              queues.configureRouters(normalized);
+            }
           } catch (error) {
             return fail(id, 'BAD_CONFIG', String(error?.message ?? error));
           }
