@@ -176,7 +176,7 @@ export function httpHandler({ queues, audit, feed, version, uptimeMs, persistCon
         resolve(value);
       };
       queues.attachWaiter(waiterId, {
-        onGranted: (result) => finish({ status: 'granted', leaseId: result.lease.id, queue: result.queue, waitedMs: result.waitedMs, claimToken: result.lease.claimToken ?? null }),
+        onGranted: (result) => finish({ status: 'granted', leaseId: result.lease.id, queue: result.queue, waitedMs: result.waitedMs, claimToken: result.lease.claimToken ?? null, ...(result.lease.chosenModel ? { chosenModel: result.lease.chosenModel } : {}) }),
         onRejected: () => finish({ status: 'cancelled' }),
       });
       if (settled) return; // attachWaiter drained the queue synchronously: already granted
@@ -215,9 +215,9 @@ export function httpHandler({ queues, audit, feed, version, uptimeMs, persistCon
         const identityId = leaseSession(payload);
         const result = queues.acquire({ identityId, ...pick(payload, ACQUIRE_FIELDS) });
         if (result.status === 'queued') {
-          return respond({ status: 'queued', waiterId: result.waiter.id, queue: result.queue, position: result.position, active: result.active, limit: result.limit });
+          return respond({ status: 'queued', waiterId: result.waiter.id, queue: result.queue, position: result.position, active: result.active, limit: result.limit, ...(result.chosenModel ? { chosenModel: result.chosenModel } : {}) });
         }
-        return respond({ status: result.status, leaseId: result.lease.id, queue: result.queue, claimToken: result.lease.claimToken ?? null });
+        return respond({ status: result.status, leaseId: result.lease.id, queue: result.queue, claimToken: result.lease.claimToken ?? null, ...(result.chosenModel ? { chosenModel: result.chosenModel } : {}) });
       }
       case 'wait': {
         leaseSession(payload);
@@ -227,7 +227,7 @@ export function httpHandler({ queues, audit, feed, version, uptimeMs, persistCon
           // The waiter may have been promoted while no poll was in flight.
           const grant = queues.takeGrant(waiterId);
           if (grant !== undefined) {
-            return respond({ status: 'granted', leaseId: grant.leaseId, queue: grant.queue, waitedMs: grant.waitedMs, claimToken: grant.claimToken ?? null });
+            return respond({ status: 'granted', leaseId: grant.leaseId, queue: grant.queue, waitedMs: grant.waitedMs, claimToken: grant.claimToken ?? null, ...(grant.chosenModel ? { chosenModel: grant.chosenModel } : {}) });
           }
           throw new TanError('NO_SUCH_WAITER', `unknown waiter "${waiterId}"`);
         }

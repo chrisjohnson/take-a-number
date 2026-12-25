@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { Queues } from '../daemon/lib/queues.js';
 import { Audit } from '../daemon/lib/audit.js';
 import { EventFeed, handleConnection, connectEvents } from '../daemon/lib/protocol.js';
+import { createRouter, createRouterState } from '../daemon/lib/router.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'tan-test-'));
 const sockPath = join(dir, 'tan.sock');
@@ -30,7 +31,12 @@ before(() => {
     queues: [{ id: 'gpu-a', limit: 1, models: ['small-dense'] }],
     unmapped: 'unlimited',
     queueLimit: 10,
+    // A fixed router over the one model: the alias exercises chosenModel on
+    // grant/wait/checkout without disturbing any other test (no other test
+    // requests "smart-router").
+    routers: [{ id: 'smart-router', models: ['small-dense'], policy: { type: 'fixed', ttlMinutes: 5 } }],
   });
+  queues.router = createRouter({ queues, state: createRouterState({}) });
   audit = new Audit(join(dir, 'audit'));
   feed = new EventFeed();
   feed.setFrameBuilder(() => ({ type: 'status', ...queues.snapshot() }));
@@ -286,6 +292,7 @@ test('release honors an optional reason (audited verbatim)', async () => {
 
 test('set-limits accepts routers, keeps them when omitted, refuses a router id a queue serves', async () => {
   const s = await registered();
+  const existing = (await s.request('status')).routers;
   const routers = [{ id: 'smart-router', models: ['small-dense'], policy: { type: 'alternate', ttlMinutes: 30 } }];
   const res = await s.request('set-limits', { queues: [{ id: 'gpu-a', limit: 1, models: ['small-dense'] }], routers });
   assert.equal(res.ok, true);
@@ -298,9 +305,61 @@ test('set-limits accepts routers, keeps them when omitted, refuses a router id a
     () => assert.fail('a router id a queue serves must be refused'),
     (error) => assert.match(error.message, /BAD_CONFIG/),
   );
-  // Restore: no routers, the queue as the other tests expect it.
-  await s.request('set-limits', { queues: [{ id: 'gpu-a', limit: 1, models: ['small-dense'] }], routers: [] });
+  // Restore: the routers and the queue as the other tests expect them.
+  await s.request('set-limits', { queues: [{ id: 'gpu-a', limit: 1, models: ['small-dense'] }], routers: existing });
   s.raw.destroy();
+});
+
+test('a router alias grants with chosenModel, and checkout by the alias carries it', async () => {
+  const a = await registered();
+  const grant = await a.request('acquire', { model: 'smart-router', session: 'proto-s1', kind: 'interactive-chat' });
+  assert.equal(grant.status, 'granted');
+  assert.equal(grant.chosenModel, 'small-dense', 'the concrete candidate rides on the grant');
+  assert.equal(grant.queue, 'gpu-a');
+  // The compliant path: the proxy claims the held lease by the SAME (alias)
+  // model the request body carries, and learns the candidate from the claim.
+  const claim = await a.request('checkout', { model: 'smart-router', instance: 'unit' });
+  assert.equal(claim.leaseId, grant.leaseId);
+  assert.equal(claim.chosenModel, 'small-dense');
+  await a.request('release', { leaseId: grant.leaseId });
+  a.raw.destroy();
+});
+
+test('a queued router request is granted through wait with chosenModel', async () => {
+  const a = await registered();
+  const b = await registered();
+  const hold = await a.request('acquire', { model: 'small-dense' });
+  const queued = await b.request('acquire', { model: 'smart-router' });
+  assert.equal(queued.status, 'queued');
+  assert.equal(queued.chosenModel, 'small-dense');
+  assert.equal(queued.queue, 'gpu-a');
+  const waitPromise = b.request('wait', { waiterId: queued.waiterId, timeoutMs: 3000 });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await a.request('release', { leaseId: hold.leaseId });
+  const wait = await waitPromise;
+  assert.equal(wait.status, 'granted');
+  assert.equal(wait.chosenModel, 'small-dense', 'the grant survives promotion with its candidate');
+  await b.request('release', { leaseId: wait.leaseId });
+  a.raw.destroy();
+  b.raw.destroy();
+});
+
+test('the routing decision is audited as a routed event', async () => {
+  const a = await registered();
+  const grant = await a.request('acquire', { model: 'smart-router', session: 'audit-s', kind: 'call', turn: 7 });
+  await a.request('release', { leaseId: grant.leaseId });
+  a.raw.destroy();
+  const routed = readAudit().map((line) => JSON.parse(line)).filter((l) => l.event === 'routed');
+  assert.ok(routed.length >= 1, 'a routed event was audited');
+  const line = routed.at(-1);
+  assert.equal(line.router, 'smart-router');
+  assert.equal(line.requested, 'smart-router');
+  assert.equal(line.chosen, 'small-dense');
+  assert.equal(line.reason, 'fixed');
+  assert.equal(line.session, 'audit-s');
+  assert.equal(line.turn, 7);
+  assert.equal(line.kind, 'call');
+  assert.deepEqual(line.slotsFree, { 'gpu-a': 1 });
 });
 
 test('events stream pushes status frames on activity', async () => {

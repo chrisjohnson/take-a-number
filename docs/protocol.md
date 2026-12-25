@@ -19,10 +19,10 @@ deadline instead, swept outside the state machine ([network.md](network.md#sessi
 | request         | response (when ok) |
 | --------------- | ------------------ |
 | `register`      | `{ identityId }`. First message on a connection; carries `harness`, `instance`, `pid`, `host`, `user`, `version` and `capability` (`static` default, or `dynamic`). |
-| `acquire`       | `{ status: 'granted', leaseId, queue, claimToken? }` · `{ status: 'queued', waiterId, queue, position }` · `{ status: 'unlimited' }` |
-| `wait`          | long-poll, ≤ 25 s: `{ status: 'granted', leaseId, queue, waitedMs, claimToken? }` · `{ status: 'still-queued', position }` · `{ status: 'cancelled' }` |
+| `acquire`       | `{ status: 'granted', leaseId, queue, claimToken?, chosenModel? }` · `{ status: 'queued', waiterId, queue, position, chosenModel? }` · `{ status: 'unlimited' }`. `chosenModel` appears when the requested model was a [router](#routers) alias: the concrete candidate the daemon chose before admission. |
+| `wait`          | long-poll, ≤ 25 s: `{ status: 'granted', leaseId, queue, waitedMs, claimToken?, chosenModel? }` · `{ status: 'still-queued', position }` · `{ status: 'cancelled' }`. |
 | `release`       | `{ released }`. Idempotent: a second release is a no-op. An optional `reason` string is audited verbatim (default `released`; the proxy sends `watchdog` for a hung generation). |
-| `checkout`      | `{ leaseId, queue }` · `{ leaseId: null }`. Admit a request by `(model, instance[, token])`; used by the [proxy](proxy.md). |
+| `checkout`      | `{ leaseId, queue, chosenModel? }` · `{ leaseId: null }`. Admit a request by `(model, instance[, token])`; used by the [proxy](proxy.md). `chosenModel` appears when the held lease was a [router](#routers) decision. |
 | `cancel`        | `{ cancelled }`. Cancels one waiter. |
 | `force-release` | `{ released }`. Operations: free a stuck lease. |
 | `status`        | full snapshot: `queues` (active leases, waiters, throughput), `identities`, `totals`, `settings`, `routers` (the configured model aliases: `id`, `models`, `policy`). |
@@ -44,9 +44,33 @@ Responses are `{ id, ok: true, ...fields }`; errors are `{ id, ok: false, error:
 | `model` | selects the queue |
 | `kind` | open string, e.g. `interactive-chat`, `set-title`, `compaction`, `subagent`, `judge`, `generate`, `image-gen`, `call` |
 | `description` | free text, clamped to 160 characters, e.g. `interactive-chat · turn 7 · "Fix the deploy script"` |
-| `session`, `sessionTitle`, `turn` | which conversation the call belongs to |
+| `session`, `sessionTitle`, `turn` | which conversation the call belongs to. `session` may be proxy-derived for a caller that presents none: a `conv-` fingerprint of the conversation's first user message, so routed conversations keep their candidate across turns (see [proxy.md](proxy.md#behaviour)). |
 | `modality` | `text` · `image` · `embedding` · `other` |
 | `meta` | free-form object |
+
+## Routers
+
+A config [`routers`](configuration.md#routers-model-aliases) entry names a model alias the
+daemon resolves to one concrete candidate model **before admission**, so the lease lands on
+the chosen candidate's queue and the concrete queue's limits still apply. Two wire additions
+come with it, both optional fields — adding fields is backwards compatible, as at the top of
+this document:
+
+- **`chosenModel`** (string) on grant-bearing responses — `acquire` granted/queued, `wait`
+  granted, `checkout` — when the request was routed: the concrete candidate the decision
+  picked. The admission proxy rewrites the forwarded request body's single `model` field to
+  it ([proxy.md](proxy.md)); other clients may ignore it.
+- **`routed`** audit event, written at decision time:
+  `{"event":"routed","router":"<id>","requested":"<alias>","chosen":"<model>","reason":"affinity|alternate|fixed|queue|router_error","session":"...","turn":N,"kind":"...","slotsFree":{"<queueId>":N,...}}`
+  — `session`/`turn`/`kind` are omitted when the acquire metadata did not carry them, and
+  `slotsFree` snapshots the free slots of the candidate queues at decision time
+  (`null` = unlimited).
+
+The decision itself (session affinity, the fixed/alternate policies, the fewest-waiters
+fallback) and its fail-open behaviour are described in
+[configuration.md](configuration.md#how-the-choice-is-made). A router failure never fails a
+call: it degrades to the request's unmapped handling and is audited with reason
+`router_error`.
 
 ## Fail-open
 

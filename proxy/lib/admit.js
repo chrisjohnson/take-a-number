@@ -19,7 +19,7 @@
 import { TanError } from '../../client/index.mjs';
 
 export function createAdmitter({ client }) {
-  return async function admit({ model, instance, claimToken, signal } = {}) {
+  return async function admit({ model, instance, claimToken, session, signal } = {}) {
     if (signal?.aborted) throw new TanError('ABORTED', 'aborted before admitting');
     // Compliant path: claim a lease this (self-identified) client reserved. The
     // daemon decides by the identity's capability — static admits by identity
@@ -27,25 +27,33 @@ export function createAdmitter({ client }) {
     // validates and consumes. `claimToken` is undefined for static clients.
     if (instance && model) {
       const claim = await client.checkout({ model, instance, ...(claimToken !== undefined ? { token: claimToken } : {}) });
-      if (claim?.leaseId) return { leaseId: claim.leaseId, source: 'checkout' };
+      if (claim?.leaseId) {
+        // A routed lease carries the concrete candidate the daemon chose for a
+        // router alias; the caller rewrites the request's model field to match.
+        return { leaseId: claim.leaseId, source: 'checkout', ...(typeof claim.chosenModel === 'string' ? { chosenModel: claim.chosenModel } : {}) };
+      }
       // Nothing claimable (static: already claimed; dynamic: missing/lapsed/wrong
       // token): fall through to the hard path, not double-acquire.
     }
-    return hardAdmit(client, { model, signal });
+    return hardAdmit(client, { model, session, signal });
   };
 }
 
-async function hardAdmit(client, { model, signal }) {
+async function hardAdmit(client, { model, session, signal }) {
   const fields = {
     model: model ?? undefined,
     kind: 'proxy',
     description: model ? `proxy · ${model}` : 'proxy · unmapped',
+    // Session affinity key for a routed model (docs/protocol.md call metadata):
+    // the daemon keeps a session's candidate within the router's TTL. Undefined
+    // for callers that present none — the decision is then made fresh.
+    ...(typeof session === 'string' && session !== '' ? { session } : {}),
   };
   const result = await client.acquire(fields);
   if (signal?.aborted) throw new TanError('ABORTED', 'aborted while admitting');
   if (result.status === 'degraded') return { leaseId: null, source: 'degraded' };
   if (result.status === 'granted' || result.status === 'unlimited') {
-    return { leaseId: result.leaseId, source: result.status };
+    return { leaseId: result.leaseId, source: result.status, ...(typeof result.chosenModel === 'string' ? { chosenModel: result.chosenModel } : {}) };
   }
   // Queued: long-poll until granted. An abort must interrupt the in-flight
   // long-poll (not just be noticed after it resolves), so each tick races the
@@ -75,7 +83,7 @@ async function hardAdmit(client, { model, signal }) {
     } else {
       w = await client.waitFor({ waiterId });
     }
-    if (w.status === 'granted') return { leaseId: w.leaseId, source: 'acquire', queue };
+    if (w.status === 'granted') return { leaseId: w.leaseId, source: 'acquire', queue, ...(typeof w.chosenModel === 'string' ? { chosenModel: w.chosenModel } : {}) };
     if (w.status === 'degraded') return { leaseId: null, source: 'degraded' };
     if (w.status === 'cancelled') throw new TanError('CANCELLED', 'waiter was cancelled');
     // 'still-queued': the long-poll expired; loop and keep waiting.

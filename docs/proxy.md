@@ -22,9 +22,12 @@ FIFO queue.
   it is just a slow response.
 
 The proxy is a **gate, not a transformer**: request and response bytes pass through
-unmodified (SSE token streams included). It adds one local round-trip to the daemon per
-request, about 0.4 ms measured (`test/proxy-perf.test.js` asserts a generous bound on every
-test run).
+unmodified (SSE token streams included). The single exception is a [routed](configuration.md#routers-model-aliases)
+request — when the daemon resolves a router alias to a concrete candidate, the proxy
+rewrites that one `model` field in the (already-buffered) request body to the candidate
+before forwarding; everything else, byte for byte, is untouched. It adds one local
+round-trip to the daemon per request, about 0.4 ms measured (`test/proxy-perf.test.js`
+asserts a generous bound on every test run).
 
 ```sh
 node proxy/main.js --upstream 127.0.0.1:4000 --listen 127.0.0.1:4140
@@ -51,6 +54,22 @@ Flags and environment variables: [configuration](configuration.md#proxy).
   In-flight and unlimited leases are exempt.
 - **Hard queue / unmapped.** `acquire` (a real lease for a mapped model, an unlimited lease
   for an unmapped one), long-poll until granted, forward, release when the response settles.
+- **Routed models.** A request whose `model` is a configured [router](configuration.md#routers-model-aliases)
+  alias is decided by the daemon before admission: the lease lands on the chosen candidate's
+  queue, the grant/checkout response carries `chosenModel`, and the proxy rewrites that
+  single `model` field in the forwarded body to match. An optional `x-tan-session: <key>`
+  header rides to the daemon as the acquire's `session` metadata, which is what session
+  affinity keys on (it is stripped before forwarding, like the other `x-tan-*` headers). A
+  router failure never fails the call: the request degrades to its unmapped handling.
+- **Conversation fingerprint.** Most traffic arrives non-compliant — no `session` metadata —
+  and a conversation that flips between candidate models every turn breaks the session-lock
+  contract. So when no `x-tan-session` header is present and the (already-buffered) JSON body
+  carries a `messages` array, the proxy derives a key in that same parse pass:
+  `session = "conv-" + sha256(<first user message text, text parts only>).slice(0, 16)`.
+  Every turn of a conversation carries the same first user message → the same key → the
+  daemon's affinity keeps the conversation on one candidate; different conversations differ.
+  Compliant clients that send `session` themselves are untouched, and a body without a user
+  message gets no key (each call decides fresh).
 - **Fail-open.** Daemon unreachable → forward without queueing (logged).
 - **Abort.** A client that goes away while queued cancels its waiter. While forwarding, the
   upstream leg is destroyed and the lease released.

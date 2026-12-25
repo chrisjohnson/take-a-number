@@ -203,7 +203,8 @@ export function handleConnection(socket, deps, initialData) {
     if (entry === undefined || entry !== pending) return;
     clearTimeout(pending.timer);
     pendingWaits.delete(waiterId);
-    respond(pending.id, true, { status: 'granted', leaseId: result.lease.id, queue: result.queue, waitedMs: result.waitedMs, claimToken: result.lease.claimToken ?? null });
+    const lease = result.lease;
+    respond(pending.id, true, { status: 'granted', leaseId: lease.id, queue: result.queue, waitedMs: result.waitedMs, claimToken: lease.claimToken ?? null, ...(lease.chosenModel ? { chosenModel: lease.chosenModel } : {}) });
   };
 
   const onRejected = (waiterId, pending) => () => {
@@ -253,9 +254,10 @@ export function handleConnection(socket, deps, initialData) {
               position: result.position,
               active: result.active,
               limit: result.limit,
+              ...(result.chosenModel ? { chosenModel: result.chosenModel } : {}),
             });
           }
-          return respond(id, true, { status: result.status, leaseId: result.lease.id, queue: result.queue, claimToken: result.lease.claimToken ?? null });
+          return respond(id, true, { status: result.status, leaseId: result.lease.id, queue: result.queue, claimToken: result.lease.claimToken ?? null, ...(result.chosenModel ? { chosenModel: result.chosenModel } : {}) });
         }
         case 'wait': {
           if (!registered) return fail(id, 'NOT_REGISTERED', 'register first');
@@ -264,7 +266,7 @@ export function handleConnection(socket, deps, initialData) {
           if (queues.waiters.get(waiterId) === undefined) {
             const grant = queues.takeGrant(waiterId);
             if (grant) {
-              return respond(id, true, { status: 'granted', leaseId: grant.leaseId, queue: grant.queue, waitedMs: grant.waitedMs, claimToken: grant.claimToken ?? null });
+              return respond(id, true, { status: 'granted', leaseId: grant.leaseId, queue: grant.queue, waitedMs: grant.waitedMs, claimToken: grant.claimToken ?? null, ...(grant.chosenModel ? { chosenModel: grant.chosenModel } : {}) });
             }
             return fail(id, 'NO_SUCH_WAITER', `unknown waiter "${waiterId}"`);
           }
@@ -320,7 +322,7 @@ export function handleConnection(socket, deps, initialData) {
           if (!registered) return fail(id, 'NOT_REGISTERED', 'register first');
           const { model, instance, token } = msg;
           const result = queues.checkout({ model, instance, token });
-          return respond(id, true, { leaseId: result === null ? null : result.leaseId, queue: result === null ? null : result.queue });
+          return respond(id, true, { leaseId: result === null ? null : result.leaseId, queue: result === null ? null : result.queue, ...(result !== null && result.chosenModel ? { chosenModel: result.chosenModel } : {}) });
         }
         case 'force-release': {
           const { leaseId } = msg;
