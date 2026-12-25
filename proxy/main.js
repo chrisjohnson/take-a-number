@@ -31,7 +31,7 @@ const STRIP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailing-headers', 'transfer-encoding', 'upgrade', 'host', 'content-length',
   // Proxy-internal admission headers: never forwarded to the upstream model.
-  'x-tan-client', 'x-tan-claim',
+  'x-tan-client', 'x-tan-claim', 'x-tan-session',
 ]);
 
 function parseArgs(argv) {
@@ -130,6 +130,24 @@ function extractRequest(body) {
     };
   } catch {
     return { model: null, stream: false };
+  }
+}
+
+// The single exception to "gate, not a transformer": when the daemon routed
+// this request (the model was a router alias and the response carries the
+// concrete candidate it chose), the forwarded body's `model` field becomes
+// that candidate — the model the lease actually landed on. ONLY that one
+// field changes; every other byte of the (already-buffered) JSON body is
+// re-serialised verbatim. Fail-open: anything unexpected forwards the original
+// body unchanged — the router is never a reason a call fails.
+function rewriteModel(body, chosenModel) {
+  try {
+    const obj = JSON.parse(body.toString('utf8'));
+    if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) return body;
+    obj.model = chosenModel;
+    return Buffer.from(JSON.stringify(obj), 'utf8');
+  } catch {
+    return body;
   }
 }
 
@@ -262,9 +280,18 @@ export async function startProxy({
     // Dynamic clients also present the one-time claim token minted at grant
     // (x-tan-claim). Static clients omit it; the daemon ignores it for them.
     const claimToken = typeof req.headers['x-tan-claim'] === 'string' && req.headers['x-tan-claim'] !== '' ? req.headers['x-tan-claim'] : undefined;
+    // Session affinity key for routed models (optional): the daemon keeps a
+    // session's candidate within the router's TTL. Never forwarded upstream.
+    const session = typeof req.headers['x-tan-session'] === 'string' && req.headers['x-tan-session'] !== '' ? req.headers['x-tan-session'] : undefined;
     try {
-      const decision = await admit({ model, instance, claimToken, signal: controller.signal });
+      const decision = await admit({ model, instance, claimToken, session, signal: controller.signal });
       const leaseId = decision.leaseId;
+      // Routed request: the daemon chose a concrete candidate for the router
+      // alias the body carries. Rewrite that ONE field before forwarding, so
+      // the upstream sees the model the lease landed on.
+      if (typeof decision.chosenModel === 'string' && decision.chosenModel !== '' && decision.chosenModel !== model) {
+        body = rewriteModel(body, decision.chosenModel);
+      }
       // Generation telemetry for the dashboard's tok/s graph. Streaming requests
       // only: a non-streaming response arrives in one piece, so there is nothing
       // to watch until it is over. From the moment the request goes out until the

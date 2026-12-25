@@ -364,13 +364,15 @@ export class TanClient {
    * `token` is the one-time claim token a dynamic client presents (minted at
    * grant); static clients omit it. Resolves {leaseId, queue}; {leaseId: null}
    * when there is no held lease to claim (or the token is invalid/lapsed) or the
-   * daemon is unreachable (the proxy then hard-queues).
+   * daemon is unreachable (the proxy then hard-queues). A routed lease also
+   * carries `chosenModel`: the concrete candidate the daemon picked for a
+   * router alias before admission.
    */
   async checkout({ model, instance, token } = {}) {
     if (this.degraded || this.socket === null) return { leaseId: null, queue: null };
     try {
       const res = await this.#send({ type: 'checkout', model, instance, ...(token !== undefined ? { token } : {}) });
-      return { leaseId: res.leaseId ?? null, queue: res.queue ?? null };
+      return { leaseId: res.leaseId ?? null, queue: res.queue ?? null, ...(typeof res.chosenModel === 'string' ? { chosenModel: res.chosenModel } : {}) };
     } catch (error) {
       if (error instanceof TanError && (error.code === 'NOT_CONNECTED' || error.code === 'DISCONNECTED' || error.code === 'TIMEOUT')) {
         this.#armDegradedTimer();

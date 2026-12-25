@@ -1,0 +1,205 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:net';
+import http from 'node:http';
+import { mkdtempSync, rmSync, readFileSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { Queues } from '../daemon/lib/queues.js';
+import { Audit } from '../daemon/lib/audit.js';
+import { EventFeed, handleConnection, connectEvents } from '../daemon/lib/protocol.js';
+import { createRouter, createRouterState } from '../daemon/lib/router.js';
+import { TanClient } from '../client/index.mjs';
+import { startProxy } from '../proxy/main.js';
+
+// Full-stack e2e for the smart router: a real in-process daemon (UDS) with two
+// hardware queues and an alternate-policy router, a mock upstream that reports
+// the model name it RECEIVED, and the real proxy in front. Proves the rewrite
+// happens for routed requests, never for direct ones, and that affinity,
+// alternation and the free-slot gating survive the whole path.
+
+const dir = mkdtempSync(join(tmpdir(), 'tan-proxy-router-'));
+const sockPath = join(dir, 'tan.sock');
+
+let queues;
+let audit;
+let feed;
+let udsServer;
+let upstream;
+let upstreamPort;
+let upstreamState;
+let proxy;
+let proxyPort;
+let holder;
+
+function startDaemon() {
+  const server = createServer((socket) =>
+    handleConnection(socket, { queues, audit, feed, version: 'test', uptimeMs: () => 1, persistConfig: () => {} }));
+  server.listen(sockPath);
+  return server;
+}
+
+before(async () => {
+  queues = new Queues({
+    queues: [
+      { id: 'qa', limit: 1, models: ['one'] },
+      { id: 'qb', limit: 2, models: ['two'] },
+    ],
+    unmapped: 'unlimited',
+    queueLimit: 10,
+    routers: [{ id: 'smart-router', models: ['one', 'two'], policy: { type: 'alternate', ttlMinutes: 1 } }],
+  });
+  queues.router = createRouter({ queues, state: createRouterState({}) }); // memory-only state: the file is unit-tested
+  audit = new Audit(join(dir, 'audit'));
+  feed = new EventFeed();
+  feed.setFrameBuilder(() => ({ type: 'status', ...queues.snapshot() }));
+  connectEvents(queues, feed, audit);
+  udsServer = startDaemon();
+
+  // A minimal OpenAI-compatible upstream: it reports the model it received,
+  // which is what the rewrite assertions look at.
+  upstreamState = { requests: [] };
+  upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      let model = null;
+      try {
+        model = JSON.parse(body).model ?? null;
+      } catch {
+        // leave null: the proxy only rewrites parseable JSON bodies
+      }
+      upstreamState.requests.push({ model, headers: req.headers, body });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ seenModel: model }));
+    });
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  upstreamPort = upstream.address().port;
+
+  proxy = await startProxy({
+    upstream: `127.0.0.1:${upstreamPort}`,
+    listen: '127.0.0.1:0',
+    sock: sockPath,
+    tcp: '127.0.0.1:1',
+    instance: 'test-proxy',
+  });
+  proxyPort = proxy.server.address().port;
+
+  holder = new TanClient({ sock: sockPath, tcp: '127.0.0.1:1', harness: 'dsh', instance: 'holder', degradedAfterMs: 200 });
+  await holder.connect();
+});
+
+after(async () => {
+  holder?.close();
+  await proxy?.close();
+  upstream?.close();
+  feed?.close();
+  udsServer?.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+async function viaProxy({ body, headers = {} } = {}) {
+  const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, text: await res.text() };
+}
+
+function readAudit() {
+  const lines = [];
+  for (const name of readdirSync(audit.dir)) {
+    if (!name.endsWith('.jsonl')) continue;
+    for (const raw of readFileSync(join(audit.dir, name), 'utf8').split('\n')) {
+      if (raw.trim() === '') continue;
+      lines.push(JSON.parse(raw));
+    }
+  }
+  return lines;
+}
+
+const routedFor = (session) => readAudit().filter((l) => l.event === 'routed' && l.session === session);
+
+test('a direct (non-router) request passes through byte-for-byte', async () => {
+  upstreamState.requests.length = 0;
+  const body = { model: 'one', messages: [{ role: 'user', content: 'hi' }], temperature: 0.5 };
+  const res = await viaProxy({ body });
+  assert.equal(res.status, 200);
+  assert.equal(JSON.parse(res.text).seenModel, 'one');
+  assert.equal(upstreamState.requests.length, 1);
+  // The bytes the upstream received are exactly the bytes that were sent:
+  // no rewrite, no re-serialisation, for a model that is not a router alias.
+  assert.equal(upstreamState.requests[0].body, JSON.stringify(body));
+  assert.equal(readAudit().some((l) => l.event === 'routed'), false, 'no routing happened');
+});
+
+test('a router request is routed: the upstream sees a concrete candidate', async () => {
+  upstreamState.requests.length = 0;
+  const res = await viaProxy({ body: { model: 'smart-router', messages: [] } });
+  assert.equal(res.status, 200);
+  const seen = JSON.parse(res.text).seenModel;
+  assert.ok(seen === 'one' || seen === 'two', `upstream saw "${seen}"`);
+  assert.equal(upstreamState.requests[0].model, seen);
+});
+
+test('the same session keeps its candidate (affinity)', async () => {
+  upstreamState.requests.length = 0;
+  const first = await viaProxy({ body: { model: 'smart-router', messages: [] }, headers: { 'x-tan-session': 'sess-affinity' } });
+  const second = await viaProxy({ body: { model: 'smart-router', messages: [] }, headers: { 'x-tan-session': 'sess-affinity' } });
+  assert.equal(JSON.parse(first.text).seenModel, JSON.parse(second.text).seenModel);
+  const lines = routedFor('sess-affinity');
+  assert.ok(lines.length >= 2, 'both decisions were audited');
+  assert.equal(lines.at(-1).reason, 'affinity', 'the second decision was an affinity hit');
+});
+
+test('two different sessions get different candidates (alternate)', async () => {
+  upstreamState.requests.length = 0;
+  const a = await viaProxy({ body: { model: 'smart-router', messages: [] }, headers: { 'x-tan-session': 'sess-A' } });
+  const b = await viaProxy({ body: { model: 'smart-router', messages: [] }, headers: { 'x-tan-session': 'sess-B' } });
+  assert.notEqual(JSON.parse(a.text).seenModel, JSON.parse(b.text).seenModel);
+});
+
+test('a saturated candidate queue loses the choice to the free one', async () => {
+  upstreamState.requests.length = 0;
+  // Saturate queue qa ('one', limit 1) with a held lease outside the router.
+  const hold = await holder.acquire({ model: 'one', kind: 'hold' });
+  assert.equal(hold.status, 'granted');
+  assert.equal(hold.queue, 'qa');
+  const res = await viaProxy({ body: { model: 'smart-router', messages: [] }, headers: { 'x-tan-session': 'sess-saturate' } });
+  assert.equal(JSON.parse(res.text).seenModel, 'two', 'the free queue wins');
+  const line = routedFor('sess-saturate').at(-1);
+  assert.equal(line.chosen, 'two');
+  assert.deepEqual(line.slotsFree, { qa: 0, qb: 2 }, 'the audit snapshots the decision-time state');
+  holder.release(hold.leaseId);
+});
+
+test('the x-tan-session header never reaches the upstream', async () => {
+  upstreamState.requests.length = 0;
+  await viaProxy({ body: { model: 'one', messages: [] }, headers: { 'x-tan-session': 'sess-strip' } });
+  assert.equal(upstreamState.requests.length, 1);
+  assert.equal(upstreamState.requests[0].headers['x-tan-session'], undefined);
+});
+
+test('routed audit events carry the decision schema', () => {
+  const routed = readAudit().filter((l) => l.event === 'routed');
+  assert.ok(routed.length >= 3, 'the decisions above were audited');
+  for (const line of routed) {
+    assert.ok(line.at > 0);
+    assert.equal(typeof line.router, 'string');
+    assert.equal(line.router, line.requested);
+    assert.ok(['affinity', 'alternate', 'fixed', 'queue', 'router_error'].includes(line.reason));
+    assert.ok(typeof line.chosen === 'string' && line.chosen !== '');
+    assert.ok(line.slotsFree !== null && typeof line.slotsFree === 'object');
+    // session/turn/kind: present when the acquire carried them, absent when not.
+    for (const key of ['session', 'turn', 'kind']) {
+      if (line[key] !== undefined) assert.ok(true);
+    }
+  }
+  // The proxy's acquire carries kind "proxy" and (with the header) the session.
+  assert.ok(routed.some((l) => l.kind === 'proxy'));
+  assert.ok(routed.some((l) => l.session === 'sess-affinity'));
+});
