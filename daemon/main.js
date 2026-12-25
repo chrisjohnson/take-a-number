@@ -16,6 +16,7 @@ import { EventFeed, handleConnection, connectEvents } from './lib/protocol.js';
 import { httpHandler } from './lib/http.js';
 import { createMetrics } from './lib/metrics.js';
 import { ConfigError, readConfigFile, serializeConfig } from './lib/config.js';
+import { createRouter, createRouterState } from './lib/router.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -40,6 +41,7 @@ function parseArgs(argv) {
     authToken: process.env.TAN_AUTH_TOKEN ?? '',
     allowNonLoopback: process.env.TAN_ALLOW_NON_LOOPBACK === '1',
     maxHttpSessions: process.env.TAN_MAX_HTTP_SESSIONS ?? '128',
+    routerState: process.env.TAN_ROUTER_STATE ?? '',
     version: false,
     help: false,
     check: false,
@@ -54,6 +56,7 @@ function parseArgs(argv) {
       case '--dashboard': args.dashboard = argv[++i]; break;
       case '--auth-token': args.authToken = argv[++i]; break;
       case '--max-http-sessions': args.maxHttpSessions = argv[++i]; break;
+      case '--router-state': args.routerState = argv[++i]; break;
       case '--allow-non-loopback': args.allowNonLoopback = true; break;
       case '--check': args.check = true; break;
       case '--version': args.version = true; break;
@@ -63,6 +66,9 @@ function parseArgs(argv) {
         process.exit(2);
     }
   }
+  // Default: beside the audit files — the routing state is daemon bookkeeping
+  // like the audit log, and both belong to the same service directory.
+  if (args.routerState === '') args.routerState = join(args.audit, 'router-state.json');
   return args;
 }
 
@@ -93,6 +99,10 @@ variable, which wins over the default.
                      forwards to the container's bridge IP, which a loopback bind never
                      sees. The isolation then comes from the host-side publish
                      (127.0.0.1:HOSTPORT:4100). Never use this for a native service.
+  --router-state PATH router state JSON (session affinity +   $TAN_ROUTER_STATE
+                      alternation parity for model aliases).   (default <audit>/router-state.json)
+                      Loaded at start, written debounced on
+                      change; missing or corrupt starts empty.
   --check            validate the config file and exit (0 = ok)
   --version          print the version
   --help             this text
@@ -161,6 +171,14 @@ const queues = new Queues({
   queueLimit: config.queueLimit,
   routers: config.routers,
 });
+// Smart router: session affinity + alternation parity live in a small JSON
+// state file (loaded at startup, written debounced on change, flushed on
+// shutdown). A missing or corrupt file starts empty — routing state is an
+// optimisation, and a router failure degrades to the unmapped policy, never
+// to a failed call. The router reads the queue state (free slots, waiters)
+// and the live router definitions straight off `queues`.
+const routerState = createRouterState({ path: args.routerState });
+queues.router = createRouter({ queues, state: routerState });
 const feed = new EventFeed();
 feed.setFrameBuilder(() => ({ type: 'status', asOf: Date.now(), uptimeMs: uptimeMs(), version: VERSION, ...queues.snapshot() }));
 connectEvents(queues, feed, audit);
@@ -269,6 +287,11 @@ const udsServer = createServer((socket) => {
 const shutdown = (signal) => {
   process.stderr.write(`take-a-number: ${signal} received, shutting down\n`);
   audit.record({ event: 'daemon_stopped', pid: process.pid });
+  try {
+    routerState.flush(); // persist affinity/parity now instead of waiting for the debounce
+  } catch {
+    // best effort
+  }
   feed.close();
   tcpServer.close();
   udsServer.close();

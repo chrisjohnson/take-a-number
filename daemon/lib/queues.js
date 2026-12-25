@@ -81,10 +81,14 @@ export class Queues {
    * @param {string} [options.unmapped] 'unlimited' (default) or 'reject'
    * @param {number} [options.queueLimit] bound on waiters per queue
    * @param {Array<object>} [options.routers] validated router definitions (config.js owns the rules)
+   * @param {{decide:(fields:object)=>(object|null)}} [options.router] the routing hook (daemon/lib/router.js):
+   *   when an acquire's model is a router id, decide() picks the concrete
+   *   candidate BEFORE admission so the lease lands on that candidate's queue.
+   *   Any throw from decide() is fail-open: the call proceeds as unmapped.
    * @param {(type:string, payload:object)=>void} [options.onEvent]
    * @param {()=>number} [options.now]
    */
-  constructor({ queues, unmapped = 'unlimited', queueLimit = 1000, routers = [], onEvent = () => {}, now = nowMs } = {}) {
+  constructor({ queues, unmapped = 'unlimited', queueLimit = 1000, routers = [], router = null, onEvent = () => {}, now = nowMs } = {}) {
     this.unmapped = unmapped;
     this.queueLimit = queueLimit;
     this.onEvent = onEvent;
@@ -101,6 +105,7 @@ export class Queues {
     // Router definitions (already validated by config.js). Queues only holds and
     // echoes them; the routing decision itself is injected (see `router`).
     this.routers = routers.map(cloneRouter);
+    this.router = router;
     this.configure(queues ?? []);
   }
 
@@ -365,6 +370,7 @@ export class Queues {
       identityId: lease.identityId,
       ...this.#idFields(lease.identityId),
       model: lease.model ?? null,
+      ...(lease.chosenModel !== undefined ? { chosenModel: lease.chosenModel } : {}),
       kind: lease.kind ?? 'call',
       description: lease.description ?? null,
       session: lease.session ?? null,
@@ -382,9 +388,14 @@ export class Queues {
 
   /**
    * Synchronous admission decision.
-   * Returns {status:'granted', lease, queue} | {status:'queued', waiter, queue, position, active, limit}
-   * | {status:'unlimited', lease, queue:null} (unmapped model with unmapped:'unlimited').
+   * Returns {status:'granted', lease, queue, chosenModel?} | {status:'queued', waiter, queue, position, active, limit, chosenModel?}
+   * | {status:'unlimited', lease, queue:null, chosenModel?} (unmapped model with unmapped:'unlimited').
    * Throws TanError('QUEUE_FULL') / TanError('NO_SUCH_QUEUE') / TanError('UNMAPPED_REJECTED').
+   *
+   * When the model is a router id, the routing hook decides the concrete
+   * candidate BEFORE admission, so the lease lands on the chosen candidate's
+   * queue; `chosenModel` rides back on the result so the transport can echo it
+   * (and the proxy can rewrite the request body's model to match).
    */
   acquire(fields) {
     const { identityId, model = null, provider = null } = fields;
@@ -401,16 +412,50 @@ export class Queues {
       modality: typeof fields.modality === 'string' && fields.modality !== '' ? fields.modality : null,
       meta: fields.meta !== null && typeof fields.meta === 'object' && !Array.isArray(fields.meta) ? fields.meta : null,
     };
-    const queueId = this.queueFor(base.model, provider);
+
+    // Router alias? Decide the concrete candidate now, so the admission below
+    // lands on that candidate's queue. Fail-open: a router that throws (or is
+    // misbehaving) is treated exactly like an unmapped model — the existing
+    // unmapped policy applies — and audited with reason "router_error". The
+    // router must never become a reason a call fails.
+    let chosenModel = null;
+    if (this.router !== null && base.model !== null) {
+      const routed = (payload, reason) => this.onEvent('routed', {
+        router: base.model,
+        requested: base.model,
+        ...(payload ?? {}),
+        reason,
+        ...(base.session !== null ? { session: base.session } : {}),
+        ...(base.turn !== null ? { turn: base.turn } : {}),
+        ...(typeof fields.kind === 'string' && fields.kind !== '' ? { kind: fields.kind } : {}),
+      });
+      let decision = null;
+      let failed = false;
+      try {
+        decision = this.router.decide({ model: base.model, session: base.session, kind: base.kind, turn: base.turn });
+      } catch {
+        failed = true;
+      }
+      if (failed) {
+        routed({ chosen: null, slotsFree: {} }, 'router_error');
+      } else if (decision !== null && decision !== undefined) {
+        chosenModel = decision.chosen;
+        routed({ chosen: decision.chosen, slotsFree: decision.slotsFree ?? {} }, decision.reason);
+      }
+    }
+    // The lease/waiter keeps the REQUESTED model verbatim (metadata invariant);
+    // the concrete candidate rides alongside as `chosenModel`.
+    const meta = chosenModel !== null ? { ...base, chosenModel } : base;
+    const queueId = this.queueFor(chosenModel ?? base.model, provider);
     if (queueId === null) {
       if (this.unmapped === 'reject') {
-        this.onEvent('rejected', { ...base, ...this.#idFields(identityId), reason: 'unmapped' });
+        this.onEvent('rejected', { ...meta, ...this.#idFields(identityId), reason: 'unmapped' });
         throw new TanError('UNMAPPED_REJECTED', `model "${base.model}" is not mapped to any queue`, { model: base.model });
       }
       // Unmapped model: a synthetic unlimited lease. Tracked (so release and
       // identityDown work, and the audit records it) but never counted against a queue.
       const lease = {
-        ...base,
+        ...meta,
         id: randomUUID(),
         queue: null,
         unlimited: true,
@@ -420,19 +465,19 @@ export class Queues {
       lease.release = () => this.release(lease.id);
       this.leases.set(lease.id, lease);
       this.onEvent('granted', { ...this.#leaseFields(lease), queue: null, unlimited: true, active: 0, limit: null, waitedMs: 0 });
-      return { status: 'unlimited', lease, queue: null };
+      return { status: 'unlimited', lease, queue: null, chosenModel };
     }
     const bucket = this.#bucket(queueId);
     if (bucket.limit === Infinity) {
-      const lease = this.#lease(queueId, { ...base, unlimited: true });
-      return { status: 'granted', lease, queue: queueId };
+      const lease = this.#lease(queueId, { ...meta, unlimited: true });
+      return { status: 'granted', lease, queue: queueId, chosenModel };
     }
     if (bucket.active.size < bucket.limit && bucket.waiters.length === 0) {
-      const lease = this.#lease(queueId, base);
-      return { status: 'granted', lease, queue: queueId };
+      const lease = this.#lease(queueId, meta);
+      return { status: 'granted', lease, queue: queueId, chosenModel };
     }
     if (bucket.waiters.length >= this.queueLimit) {
-      this.onEvent('rejected', { ...base, ...this.#idFields(identityId), queue: queueId, reason: 'queue_full', waiting: bucket.waiters.length });
+      this.onEvent('rejected', { ...meta, ...this.#idFields(identityId), queue: queueId, reason: 'queue_full', waiting: bucket.waiters.length });
       throw new TanError('QUEUE_FULL', `queue "${queueId}" is full (${bucket.waiters.length} waiting)`, { queue: queueId, limit: bucket.limit, waiting: bucket.waiters.length });
     }
     const waiter = {
@@ -441,7 +486,7 @@ export class Queues {
       enqueuedAt: this.now(),
       resolve: null,
       reject: null,
-      ...base,
+      ...meta,
     };
     bucket.waiters.push(waiter);
     this.waiters.set(waiter.id, waiter);
@@ -454,12 +499,13 @@ export class Queues {
       kind: waiter.kind,
       description: waiter.description,
       session: waiter.session,
+      ...(waiter.chosenModel !== undefined ? { chosenModel: waiter.chosenModel } : {}),
       position: bucket.waiters.length,
       waiting: bucket.waiters.length,
       active: bucket.active.size,
       limit: bucket.limit,
     });
-    return { status: 'queued', waiter, queue: queueId, position: bucket.waiters.length, active: bucket.active.size, limit: bucket.limit };
+    return { status: 'queued', waiter, queue: queueId, position: bucket.waiters.length, active: bucket.active.size, limit: bucket.limit, chosenModel };
   }
 
   #leaseFields(lease) {
@@ -468,6 +514,7 @@ export class Queues {
       identityId: lease.identityId,
       ...this.#idFields(lease.identityId),
       model: lease.model,
+      ...(lease.chosenModel !== undefined ? { chosenModel: lease.chosenModel } : {}),
       kind: lease.kind,
       description: lease.description,
       session: lease.session,
@@ -550,6 +597,7 @@ export class Queues {
         identityId: lease.identityId,
         ...this.#idFields(lease.identityId),
         model: lease.model,
+        ...(lease.chosenModel !== undefined ? { chosenModel: lease.chosenModel } : {}),
         kind: lease.kind,
         description: lease.description,
         session: lease.session,
@@ -647,7 +695,7 @@ export class Queues {
     }
     if (oldest === null) return null;
     oldest.checkedOut = true;
-    return { leaseId: oldest.id, queue: oldest.queue };
+    return { leaseId: oldest.id, queue: oldest.queue, chosenModel: oldest.chosenModel ?? null };
   }
 
   #checkoutDynamic(model, instance, token) {
@@ -663,7 +711,7 @@ export class Queues {
     if (claim.instance !== instance) return null;
     this.claims.delete(token); // consume: one request per token
     lease.checkedOut = true;
-    return { leaseId: lease.id, queue: lease.queue };
+    return { leaseId: lease.id, queue: lease.queue, chosenModel: lease.chosenModel ?? null };
   }
 
   /** The capability registered under an instance name, defaulting to static. */
@@ -706,7 +754,7 @@ export class Queues {
       // Remember the grant so a `wait` that arrives AFTER promotion can still
       // claim its lease (the waiter is already gone from the queue). The
       // claimToken (dynamic clients) rides along so takeGrant can hand it back.
-      this.grants.set(waiter.id, { leaseId: lease.id, queue: queueId, waitedMs: lease.waitedMs, identityId: waiter.identityId, claimToken: lease.claimToken ?? null });
+      this.grants.set(waiter.id, { leaseId: lease.id, queue: queueId, waitedMs: lease.waitedMs, identityId: waiter.identityId, claimToken: lease.claimToken ?? null, chosenModel: waiter.chosenModel ?? null });
       const { resolve, ...rest } = waiter;
       void rest;
       if (typeof resolve === 'function') {
@@ -751,6 +799,7 @@ export class Queues {
         identityId: lease.identityId,
         identity: this.#identityString(lease.identityId),
         model: lease.model,
+        ...(lease.chosenModel !== undefined ? { chosenModel: lease.chosenModel } : {}),
         kind: lease.kind,
         description: lease.description,
         session: lease.session,
@@ -771,6 +820,7 @@ export class Queues {
         identityId: waiter.identityId,
         identity: this.#identityString(waiter.identityId),
         model: waiter.model,
+        ...(waiter.chosenModel !== undefined ? { chosenModel: waiter.chosenModel } : {}),
         kind: waiter.kind,
         description: waiter.description,
         session: waiter.session,
