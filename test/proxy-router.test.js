@@ -163,6 +163,46 @@ test('two different sessions get different candidates (alternate)', async () => 
   assert.notEqual(JSON.parse(a.text).seenModel, JSON.parse(b.text).seenModel);
 });
 
+test('a caller with no session gets a conversation fingerprint: same first user message → same model', async () => {
+  upstreamState.requests.length = 0;
+  // Turn 2 of "the conversation": the first user message is unchanged, the
+  // rest of the transcript has grown. The fingerprint keys on the first user
+  // message only, so every turn of the conversation lands on one candidate.
+  const turn1 = { model: 'smart-router', messages: [{ role: 'user', content: 'explain the deploy script' }] };
+  const turn2 = { model: 'smart-router', messages: [{ role: 'user', content: 'explain the deploy script' }, { role: 'assistant', content: 'sure' }, { role: 'user', content: 'and the config?' }] };
+  // A multimodal first message: only the TEXT parts feed the fingerprint, so
+  // this is the same conversation as turn1 as far as the key is concerned.
+  const multimodal = { model: 'smart-router', messages: [{ role: 'user', content: [{ type: 'text', text: 'explain the deploy script' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }] };
+  const a = await viaProxy({ body: turn1 });
+  const b = await viaProxy({ body: turn2 });
+  const c = await viaProxy({ body: multimodal });
+  assert.equal(JSON.parse(a.text).seenModel, JSON.parse(b.text).seenModel);
+  assert.equal(JSON.parse(b.text).seenModel, JSON.parse(c.text).seenModel, 'text parts only: the image part does not change the key');
+  const routed = readAudit().filter((l) => l.event === 'routed' && typeof l.session === 'string' && l.session.startsWith('conv-'));
+  assert.ok(routed.length >= 3, 'the derived keys were audited');
+  assert.equal(new Set(routed.map((l) => l.session)).size, 1, 'one conversation, one key');
+  assert.equal(routed.at(-1).reason, 'affinity', 'the later turns were affinity hits');
+});
+
+test('different first user messages get different keys (alternation applies)', async () => {
+  upstreamState.requests.length = 0;
+  const a = await viaProxy({ body: { model: 'smart-router', messages: [{ role: 'user', content: 'conversation alpha' }] } });
+  const b = await viaProxy({ body: { model: 'smart-router', messages: [{ role: 'user', content: 'conversation beta' }] } });
+  assert.notEqual(JSON.parse(a.text).seenModel, JSON.parse(b.text).seenModel);
+  const routed = readAudit().filter((l) => l.event === 'routed' && typeof l.session === 'string' && l.session.startsWith('conv-'));
+  const keys = new Set(routed.slice(-2).map((l) => l.session));
+  assert.equal(keys.size, 2, 'different conversations, different keys');
+});
+
+test('a body without a user message gets no derived session', async () => {
+  upstreamState.requests.length = 0;
+  const res = await viaProxy({ body: { model: 'smart-router', messages: [{ role: 'system', content: 'you are helpful' }] } });
+  assert.equal(res.status, 200);
+  const routed = readAudit().filter((l) => l.event === 'routed' && l.session === undefined).at(-1);
+  assert.ok(routed !== undefined, 'the decision was audited without a session');
+  assert.equal(routed.reason, 'alternate', 'no affinity to hit: the decision is fresh');
+});
+
 test('a saturated candidate queue loses the choice to the free one', async () => {
   upstreamState.requests.length = 0;
   // Saturate queue qa ('one', limit 1) with a held lease outside the router.

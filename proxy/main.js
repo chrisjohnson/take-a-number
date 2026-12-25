@@ -11,6 +11,7 @@
 
 import http from 'node:http';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { TanClient } from '../client/index.mjs';
@@ -120,17 +121,48 @@ function readBody(req) {
 // means "unmapped" (forwarded without queueing a specific GPU). `stream: true`
 // marks a request whose response will be an SSE token stream — the only kind
 // whose tokens (and prefill) the proxy can watch happen in real time.
+//
+// `conversation` is the fallback session key (below), computed in this same
+// parse pass — no extra pass over the body.
 function extractRequest(body) {
-  if (body === null || body.length === 0) return { model: null, stream: false };
+  if (body === null || body.length === 0) return { model: null, stream: false, conversation: null };
   try {
     const obj = JSON.parse(body.toString('utf8'));
     return {
       model: obj && typeof obj.model === 'string' && obj.model !== '' ? obj.model : null,
       stream: obj?.stream === true,
+      conversation: conversationKey(obj),
     };
   } catch {
-    return { model: null, stream: false };
+    return { model: null, stream: false, conversation: null };
   }
+}
+
+// Fallback conversation key for callers that carry no session metadata: most
+// production traffic arrives here, non-compliant, and without a session key
+// the router would flip a conversation between candidate models every turn —
+// breaking the session-lock contract. Deterministic by construction: every
+// turn of the same conversation carries the same FIRST user message, so the
+// key is stable for the conversation and differs between conversations.
+// Text parts only (a multimodal content array contributes its text parts);
+// no user message or no text → no key (the caller simply has no affinity).
+function conversationKey(obj) {
+  const messages = obj?.messages;
+  if (!Array.isArray(messages)) return null;
+  const first = messages.find((m) => m !== null && typeof m === 'object' && m.role === 'user');
+  if (first === undefined) return null;
+  let text = null;
+  const content = first.content;
+  if (typeof content === 'string') {
+    text = content;
+  } else if (Array.isArray(content)) {
+    text = content
+      .filter((part) => part !== null && typeof part === 'object' && (part.type === 'text' || typeof part.text === 'string'))
+      .map((part) => (typeof part.text === 'string' ? part.text : ''))
+      .join('\n');
+  }
+  if (text === null || text === '') return null;
+  return `conv-${createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16)}`;
 }
 
 // The single exception to "gate, not a transformer": when the daemon routed
@@ -273,7 +305,7 @@ export async function startProxy({
       if (!res.headersSent) res.writeHead(413, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ error: 'body_too_large' }));
     }
-    const { model, stream } = extractRequest(body);
+    const { model, stream, conversation } = extractRequest(body);
     // Self-identification, not a secret: the client's instance name (e.g. "web"),
     // matching the instance it registered with the take-a-number daemon.
     const instance = typeof req.headers['x-tan-client'] === 'string' ? req.headers['x-tan-client'] : null;
@@ -282,7 +314,11 @@ export async function startProxy({
     const claimToken = typeof req.headers['x-tan-claim'] === 'string' && req.headers['x-tan-claim'] !== '' ? req.headers['x-tan-claim'] : undefined;
     // Session affinity key for routed models (optional): the daemon keeps a
     // session's candidate within the router's TTL. Never forwarded upstream.
-    const session = typeof req.headers['x-tan-session'] === 'string' && req.headers['x-tan-session'] !== '' ? req.headers['x-tan-session'] : undefined;
+    // Callers that present none get the deterministic conversation fingerprint
+    // above — a conversation must not flip models between turns.
+    const session = typeof req.headers['x-tan-session'] === 'string' && req.headers['x-tan-session'] !== ''
+      ? req.headers['x-tan-session']
+      : conversation ?? undefined;
     try {
       const decision = await admit({ model, instance, claimToken, session, signal: controller.signal });
       const leaseId = decision.leaseId;
