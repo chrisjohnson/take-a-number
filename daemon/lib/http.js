@@ -19,6 +19,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 
 import { identityInfoFrom, pick, ACQUIRE_FIELDS } from './protocol.js';
+import { normalizeRouters } from './config.js';
 import { TanError } from './queues.js';
 
 const MIME = {
@@ -346,6 +347,12 @@ export function httpHandler({ queues, audit, feed, version, uptimeMs, persistCon
         queues.configure(payload.queues.map((entry) => ({ ...entry, limit: entry.unlimited === true ? Infinity : entry.limit })));
         if (Number.isInteger(payload.queueLimit) && payload.queueLimit >= 1) queues.queueLimit = payload.queueLimit;
         if (payload.unmapped === 'unlimited' || payload.unmapped === 'reject') queues.unmapped = payload.unmapped;
+        // Routers omitted = keep the ones already configured (like a queue's
+        // omitted models/title); present = validated and replaced.
+        if (payload.routers !== undefined) {
+          const { routers: normalized } = normalizeRouters(payload.routers, queues.entries());
+          queues.configureRouters(normalized);
+        }
         try {
           persistConfig();
         } catch {

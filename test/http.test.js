@@ -16,11 +16,13 @@ const TOKEN = 'test-token-123';
 
 let openServer;
 let authServer;
+let routerServer;
 let openPort;
 let authPort;
+let routerPort;
 
-function makeServer(authToken, port) {
-  const queues = new Queues({
+function makeServer(authToken, port, { queues: givenQueues } = {}) {
+  const queues = givenQueues ?? new Queues({
     queues: [{ id: 'gpu-a', limit: 1, models: ['small-dense'] }],
     unmapped: 'unlimited',
     queueLimit: 10,
@@ -49,13 +51,21 @@ function makeServer(authToken, port) {
 before(async () => {
   openServer = await makeServer('', 0);
   authServer = await makeServer(TOKEN, 0);
+  routerServer = await makeServer('', 0, {
+    queues: new Queues({
+      queues: [{ id: 'gpu-a', limit: 1, models: ['small-dense'] }],
+      routers: [{ id: 'smart-router', models: ['small-dense'], policy: { type: 'fixed', ttlMinutes: 10 } }],
+    }),
+  });
   openPort = openServer.address().port;
   authPort = authServer.address().port;
+  routerPort = routerServer.address().port;
 });
 
 after(() => {
   openServer.close();
   authServer.close();
+  routerServer.close();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -143,4 +153,35 @@ test('POST /api/cancel and /api/force-release read a small body too', async () =
     assert.equal(res.status, 200, path);
     assert.equal((await res.json())[key], false);
   }
+});
+
+test('GET /api/status carries the configured routers', async () => {
+  const res = await fetch(`http://127.0.0.1:${routerPort}/api/status`);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(body.routers, [{ id: 'smart-router', models: ['small-dense'], policy: { type: 'fixed', ttlMinutes: 10 } }]);
+});
+
+test('POST /api/set-limits replaces routers; a body without routers keeps them', async () => {
+  const post = (payload) => fetch(`http://127.0.0.1:${routerPort}/api/set-limits`, { method: 'POST', body: JSON.stringify(payload) });
+  const replaced = [{ id: 'other-router', models: ['small-dense'], policy: { type: 'alternate', ttlMinutes: 5 } }];
+  let res = await post({ queues: [{ id: 'gpu-a', limit: 1 }], routers: replaced });
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).routers, replaced);
+  // Omitted routers: kept, exactly like a queue's omitted models/title.
+  res = await post({ queues: [{ id: 'gpu-a', limit: 2 }] });
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).routers, replaced);
+  const status = await (await fetch(`http://127.0.0.1:${routerPort}/api/status`)).json();
+  assert.deepEqual(status.routers, replaced);
+});
+
+test('POST /api/set-limits refuses a router id a queue serves, and changes nothing', async () => {
+  const res = await fetch(`http://127.0.0.1:${routerPort}/api/set-limits`, {
+    method: 'POST',
+    body: JSON.stringify({ queues: [{ id: 'gpu-a', limit: 1 }], routers: [{ id: 'small-dense', models: ['small-dense'] }] }),
+  });
+  assert.ok(res.status >= 400, `expected a refusal, got ${res.status}`);
+  const status = await (await fetch(`http://127.0.0.1:${routerPort}/api/status`)).json();
+  assert.deepEqual(status.routers, [{ id: 'other-router', models: ['small-dense'], policy: { type: 'alternate', ttlMinutes: 5 } }]);
 });

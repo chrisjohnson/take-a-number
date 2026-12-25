@@ -284,6 +284,25 @@ test('release honors an optional reason (audited verbatim)', async () => {
   a.raw.destroy();
 });
 
+test('set-limits accepts routers, keeps them when omitted, refuses a router id a queue serves', async () => {
+  const s = await registered();
+  const routers = [{ id: 'smart-router', models: ['small-dense'], policy: { type: 'alternate', ttlMinutes: 30 } }];
+  const res = await s.request('set-limits', { queues: [{ id: 'gpu-a', limit: 1, models: ['small-dense'] }], routers });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.routers, [{ id: 'smart-router', models: ['small-dense'], policy: { type: 'alternate', ttlMinutes: 30 } }]);
+  // A body without `routers` keeps the configured ones (like a queue's omitted models).
+  const kept = await s.request('set-limits', { queues: [{ id: 'gpu-a', limit: 1 }] });
+  assert.deepEqual(kept.routers, routers);
+  // A router id a queue serves is a config error, not a silent no-op.
+  await s.request('set-limits', { queues: [{ id: 'gpu-a', limit: 1 }], routers: [{ id: 'small-dense', models: ['small-dense'] }] }).then(
+    () => assert.fail('a router id a queue serves must be refused'),
+    (error) => assert.match(error.message, /BAD_CONFIG/),
+  );
+  // Restore: no routers, the queue as the other tests expect it.
+  await s.request('set-limits', { queues: [{ id: 'gpu-a', limit: 1, models: ['small-dense'] }], routers: [] });
+  s.raw.destroy();
+});
+
 test('events stream pushes status frames on activity', async () => {
   const a = await registered();
   const eventsSocket = await openSocket();

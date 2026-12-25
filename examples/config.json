@@ -4,6 +4,13 @@
     { "id": "gpu-1", "limit": 3, "models": ["llama-3.1-8b", "qwen-7b-*", "nomic-embed-text"] },
     { "id": "cloud", "unlimited": true, "models": ["gpt-*", "claude-*"] }
   ],
+  "routers": [
+    {
+      "id": "smart-router",
+      "models": ["llama-3.1-70b", "llama-3.1-8b"],
+      "policy": { "type": "alternate", "ttlMinutes": 30, "ttlPerModel": { "llama-3.1-70b": 60 } }
+    }
+  ],
   "unmapped": "unlimited",
   "queueLimit": 1000
 }

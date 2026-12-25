@@ -25,10 +25,10 @@ deadline instead, swept outside the state machine ([network.md](network.md#sessi
 | `checkout`      | `{ leaseId, queue }` · `{ leaseId: null }`. Admit a request by `(model, instance[, token])`; used by the [proxy](proxy.md). |
 | `cancel`        | `{ cancelled }`. Cancels one waiter. |
 | `force-release` | `{ released }`. Operations: free a stuck lease. |
-| `status`        | full snapshot: `queues` (active leases, waiters, throughput), `identities`, `totals`, `settings`. |
+| `status`        | full snapshot: `queues` (active leases, waiters, throughput), `identities`, `totals`, `settings`, `routers` (the configured model aliases: `id`, `models`, `policy`). |
 | `progress`      | `{ applied }`. Generation telemetry for a held lease: `{ leaseId, phase?: 'prefill', tokens?: n }`. Sent by the proxy as a response streams; not audited; harmless (`applied: false`) for an unknown or released lease. |
 | `events`        | the connection becomes an NDJSON status stream (150 ms coalesced, with keep-alives). |
-| `set-limits`    | reconfigure queues live (`queues`, `queueLimit`, `unmapped`) and persist to the config file. A queue entry without `models` keeps the models it already serves; one without `title` keeps its display title (`""` clears it). |
+| `set-limits`    | reconfigure queues live (`queues`, `queueLimit`, `unmapped`, `routers`) and persist to the config file. A queue entry without `models` keeps the models it already serves; one without `title` keeps its display title (`""` clears it). A body without `routers` keeps the configured routers. |
 
 Responses are `{ id, ok: true, ...fields }`; errors are `{ id, ok: false, error: { code, message, details? } }`. Codes include
 `QUEUE_FULL`, `UNMAPPED_REJECTED`, `NO_SUCH_QUEUE`, `NO_SUCH_WAITER`, `BAD_REQUEST`,

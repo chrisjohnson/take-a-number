@@ -16,6 +16,19 @@ const nowMs = () => Date.now();
 
 const DESC_MAX = 160;
 
+/** A private copy of a router definition (Queues never shares the caller's object). */
+function cloneRouter(router) {
+  return {
+    id: router.id,
+    models: [...router.models],
+    policy: {
+      type: router.policy.type,
+      ttlMinutes: router.policy.ttlMinutes,
+      ...(router.policy.ttlPerModel ? { ttlPerModel: { ...router.policy.ttlPerModel } } : {}),
+    },
+  };
+}
+
 // A single progress report may not claim more tokens than this (a misbehaving
 // client must not be able to paint the graph off the chart).
 const MAX_PROGRESS_TOKENS = 100_000;
@@ -67,10 +80,11 @@ export class Queues {
    * @param {Array<{id:string, limit:number, models?:string[]}>} options.queues
    * @param {string} [options.unmapped] 'unlimited' (default) or 'reject'
    * @param {number} [options.queueLimit] bound on waiters per queue
+   * @param {Array<object>} [options.routers] validated router definitions (config.js owns the rules)
    * @param {(type:string, payload:object)=>void} [options.onEvent]
    * @param {()=>number} [options.now]
    */
-  constructor({ queues, unmapped = 'unlimited', queueLimit = 1000, onEvent = () => {}, now = nowMs } = {}) {
+  constructor({ queues, unmapped = 'unlimited', queueLimit = 1000, routers = [], onEvent = () => {}, now = nowMs } = {}) {
     this.unmapped = unmapped;
     this.queueLimit = queueLimit;
     this.onEvent = onEvent;
@@ -84,7 +98,30 @@ export class Queues {
     this.grantTtlMs = GRANT_TTL_MS;
     this.modelQueue = new Map(); // model name (exact, or a `*` pattern) -> queue id
     this.modelPatterns = []; // [{ re, queue }] for the `*` entries of modelQueue, in config order
+    // Router definitions (already validated by config.js). Queues only holds and
+    // echoes them; the routing decision itself is injected (see `router`).
+    this.routers = routers.map(cloneRouter);
     this.configure(queues ?? []);
+  }
+
+  /**
+   * Replace the router definitions (live `set-limits`). Validation is the
+   * caller's job — config.js `normalizeRouters` owns the rules — this keeps a
+   * private copy so a caller cannot mutate the daemon's view through the object
+   * it passed in.
+   */
+  configureRouters(routers) {
+    this.routers = (routers ?? []).map(cloneRouter);
+  }
+
+  /** The queue definitions in config-file shape (what the daemon writes back on a live reconfigure). */
+  entries() {
+    return [...this.buckets.values()].map((bucket) => ({
+      id: bucket.id,
+      limit: bucket.limit,
+      ...(bucket.title ? { title: bucket.title } : {}),
+      models: [...this.modelQueue.entries()].filter(([, queueId]) => queueId === bucket.id).map(([model]) => model),
+    }));
   }
 
   configure(queues) {
@@ -771,6 +808,7 @@ export class Queues {
       settings: { unmapped: this.unmapped, queueLimit: this.queueLimit },
       queues: providers,
       identities,
+      routers: this.routers.map(cloneRouter),
     };
   }
 

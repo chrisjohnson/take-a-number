@@ -5,6 +5,7 @@ take-a-number has three moving parts, and each is configured the same way:
 the defaults are system paths only because that is what a service install wants.
 
 - [Queue config file](#queue-config-file) — what queues exist and which models they serve
+- [Routers](#routers-model-aliases) — model aliases the daemon resolves to a concrete model
 - [Daemon](#daemon) · [Proxy](#proxy) · [Client, CLI and plugins](#client-cli-and-plugins)
 - [Running as a regular user](#running-as-a-regular-user)
 
@@ -34,9 +35,11 @@ A complete example is in [`examples/config.json`](../examples/config.json).
 | `queues[].models` | `[]` | model names this queue serves. Exact names, or names with `*` wildcards (`qwen-*`, `*-mini`). Exact names win over patterns; among patterns the first one listed wins. A model may belong to only one queue. |
 | `unmapped` | `"unlimited"` | what to do with a model that matches no queue: `"unlimited"` lets it through ungated, `"reject"` refuses the call. |
 | `queueLimit` | `1000` | maximum waiters per queue; further callers are rejected with `QUEUE_FULL`. |
+| `routers` | `[]` | optional model aliases the daemon resolves to a concrete candidate model before admission — see [Routers](#routers-model-aliases). |
 
 The file is validated at start-up. A mistake — duplicate queue id, a model listed under
-two queues, `limit: 0`, a malformed `models` list — stops the daemon with an exit code
+two queues, `limit: 0`, a malformed `models` list, a router id a queue also serves — stops
+the daemon with an exit code
 of 2 and a message naming the file and the field; unknown keys (usually typos) print a
 warning. Check a file without starting anything:
 
@@ -47,8 +50,43 @@ node daemon/main.js --check --config ./config.json
 A missing file is not an error: the daemon starts with no queues and every call passes
 through ungated (visible on the dashboard, handy for a first look).
 
+## Routers (model aliases)
+
+An optional top-level `routers` array lets one model name stand for a *choice* between
+concrete models. When a caller requests a router's `id` as its `model`, the daemon picks
+one of the router's candidate `models` **before admission**, so the lease lands on the
+chosen candidate's queue and the concrete queue's limits still apply:
+
+```json
+{
+  "routers": [
+    {
+      "id": "smart-router",
+      "models": ["llama-3.1-70b", "llama-3.1-8b"],
+      "policy": { "type": "alternate", "ttlMinutes": 30, "ttlPerModel": { "llama-3.1-70b": 60 } }
+    }
+  ]
+}
+```
+
+| key | default | meaning |
+| --- | --- | --- |
+| `routers[].id` | *(required)* | the model name this router answers. Unique among routers; must not appear in any queue's `models` list. |
+| `routers[].models` | *(required)* | candidate model names, in order (the fixed policy uses the first; `alternate` walks the list). Non-empty. A candidate that maps to no queue is a warning — a call routed there passes through unmapped. |
+| `routers[].policy.type` | `"fixed"` | `"fixed"` (always the first candidate) or `"alternate"` (walks the candidates). |
+| `routers[].policy.ttlMinutes` | `0` (no affinity) | session-affinity window: a session that was routed to a candidate keeps it this long. Positive number, in minutes. |
+| `routers[].policy.ttlPerModel` | *(none)* | optional per-candidate override of `ttlMinutes` (keys must be one of the router's `models`; values positive numbers, in minutes). |
+
+The block is validated with the same rules as the queues (exit code 2, message names the
+file and the field), `--check` covers it, and the `set-limits` request accepts `routers`
+and persists them to the config file like queues — a `set-limits` body **without**
+`routers` keeps the existing ones (the same semantics an omitted `models`/`title` has on
+a queue). The status snapshot (`status` request, `/api/status`, the event stream) carries
+the configured routers (`id`, `models`, `policy`) so dashboards and API consumers can see
+them.
+
 The **Limits** dialog on the dashboard (and the `set-limits` protocol request) changes
-limits, the unmapped policy and the queue bound live, and writes them back to this file
+limits, the unmapped policy, the queue bound and the routers live, and writes them back to this file
 so they survive a restart. If the file is read-only the change still applies until the
 next restart and a warning is logged.
 

@@ -6,14 +6,14 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { ConfigError, normalizeConfig, parseConfig, readConfigFile, serializeConfig } from '../daemon/lib/config.js';
+import { ConfigError, normalizeConfig, normalizeRouters, parseConfig, readConfigFile, serializeConfig } from '../daemon/lib/config.js';
 import { Queues } from '../daemon/lib/queues.js';
 
 const MAIN = fileURLToPath(new URL('../daemon/main.js', import.meta.url));
 
-test('a minimal config gets defaults: limit 1, unmapped unlimited, queueLimit 1000', () => {
+test('a minimal config gets defaults: limit 1, unmapped unlimited, queueLimit 1000, no routers', () => {
   const { config, warnings } = normalizeConfig({ queues: [{ id: 'gpu-0' }] });
-  assert.deepEqual(config, { queues: [{ id: 'gpu-0', limit: 1, models: [] }], unmapped: 'unlimited', queueLimit: 1000 });
+  assert.deepEqual(config, { queues: [{ id: 'gpu-0', limit: 1, models: [] }], unmapped: 'unlimited', queueLimit: 1000, routers: [] });
   assert.deepEqual(warnings, []);
 });
 
@@ -53,6 +53,60 @@ test('unknown keys are warnings, not errors', () => {
   assert.match(warnings[1], /queue "a": unknown key "modles"/);
 });
 
+// --- routers ------------------------------------------------------------------------
+
+test('routers normalize with defaults: policy type fixed, ttlMinutes 0 (no affinity)', () => {
+  const { config, warnings } = normalizeConfig({
+    queues: [{ id: 'a', models: ['m1', 'm2'] }],
+    routers: [{ id: 'smart-router', models: ['m1', 'm2'] }],
+  });
+  assert.deepEqual(config.routers, [{ id: 'smart-router', models: ['m1', 'm2'], policy: { type: 'fixed', ttlMinutes: 0 } }]);
+  assert.deepEqual(warnings, []);
+});
+
+test('a full router definition round-trips through serializeConfig', () => {
+  const { config } = normalizeConfig({
+    queues: [{ id: 'a', models: ['m1', 'm2'] }],
+    routers: [{ id: 'smart-router', models: ['m1', 'm2'], policy: { type: 'alternate', ttlMinutes: 30, ttlPerModel: { m2: 45 } } }],
+  });
+  const text = serializeConfig(config);
+  assert.deepEqual(parseConfig(text).config, config);
+});
+
+for (const [name, raw, pattern] of [
+  ['routers not an array', { routers: {} }, /"routers" must be an array/],
+  ['router without id', { routers: [{ models: ['m'] }] }, /non-empty string "id"/],
+  ['duplicate router id', { routers: [{ id: 'r', models: ['m'] }, { id: 'r', models: ['m'] }] }, /duplicate router id "r"/],
+  ['router id also a queue model', { queues: [{ id: 'a', models: ['m'] }], routers: [{ id: 'm', models: ['m'] }] }, /router id "m" is listed under queue "a"/],
+  ['router with no candidates', { routers: [{ id: 'r', models: [] }] }, /"models" must be a non-empty array/],
+  ['router candidates not strings', { routers: [{ id: 'r', models: ['m', 3] }] }, /"models" must be a non-empty array/],
+  ['bad policy type', { routers: [{ id: 'r', models: ['m'], policy: { type: 'round-robin' } }] }, /"policy.type" must be "fixed" or "alternate"/],
+  ['ttlMinutes 0', { routers: [{ id: 'r', models: ['m'], policy: { ttlMinutes: 0 } }] }, /"policy.ttlMinutes" must be a number > 0/],
+  ['ttlMinutes negative', { routers: [{ id: 'r', models: ['m'], policy: { ttlMinutes: -5 } }] }, /"policy.ttlMinutes" must be a number > 0/],
+  ['ttlPerModel key not a candidate', { routers: [{ id: 'r', models: ['m'], policy: { ttlPerModel: { other: 5 } } }] }, /"policy.ttlPerModel" key "other"/],
+  ['ttlPerModel value not positive', { routers: [{ id: 'r', models: ['m'], policy: { ttlPerModel: { m: 0 } } }] }, /"policy.ttlPerModel.m" must be a number > 0/],
+]) {
+  test(`rejects ${name}`, () => {
+    assert.throws(() => normalizeConfig(raw), (error) => error instanceof ConfigError && pattern.test(error.message));
+  });
+}
+
+test('router unknown keys and unmapped candidates are warnings, not errors', () => {
+  const { routers, warnings } = normalizeRouters(
+    [{ id: 'r', models: ['m1', 'ghost'], policy: { type: 'alternate', ttlMinutes: 5 }, mode: 'turbo' }],
+    [{ id: 'a', models: ['m1', 'qwen-*'] }],
+  );
+  assert.equal(routers.length, 1);
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /unknown key "mode"/);
+  assert.match(warnings[1], /candidate model "ghost" is served by no queue/);
+});
+
+test('a candidate matching a queue wildcard maps to that queue (no warning)', () => {
+  const { warnings } = normalizeRouters([{ id: 'r', models: ['qwen-72b'] }], [{ id: 'a', models: ['qwen-*'] }]);
+  assert.deepEqual(warnings, []);
+});
+
 test('parseConfig reports invalid JSON as a ConfigError', () => {
   assert.throws(() => parseConfig('{nope'), (error) => error instanceof ConfigError && /not valid JSON/.test(error.message));
 });
@@ -74,6 +128,7 @@ test('readConfigFile: a missing file means no queues; a bad file names its path'
 test('serializeConfig round-trips, writing Infinity as unlimited:true', () => {
   const original = {
     queues: [{ id: 'a', limit: 2, models: ['x'] }, { id: 'b', limit: Infinity, models: ['y-*'] }],
+    routers: [],
     unmapped: 'reject',
     queueLimit: 50,
   };
@@ -98,6 +153,30 @@ test('daemon --check validates a config and exits non-zero on a bad one', () => 
     // env var is honoured like the flag
     const viaEnv = spawnSync(process.execPath, [MAIN, '--check'], { encoding: 'utf8', env: { ...process.env, TAN_CONFIG: good } });
     assert.equal(viaEnv.status, 0, viaEnv.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('daemon --check validates routers too', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tan-check-router-'));
+  try {
+    const good = join(dir, 'good.json');
+    const bad = join(dir, 'bad.json');
+    writeFileSync(good, JSON.stringify({
+      queues: [{ id: 'a', limit: 1, models: ['m1', 'm2'] }],
+      routers: [{ id: 'smart-router', models: ['m1', 'm2'], policy: { type: 'alternate', ttlMinutes: 30 } }],
+    }));
+    writeFileSync(bad, JSON.stringify({
+      queues: [{ id: 'a', limit: 1, models: ['m1', 'smart-router'] }],
+      routers: [{ id: 'smart-router', models: ['m1'] }],
+    }));
+    const ok = spawnSync(process.execPath, [MAIN, '--check', '--config', good], { encoding: 'utf8' });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stdout, /1 router/);
+    const fail = spawnSync(process.execPath, [MAIN, '--check', '--config', bad], { encoding: 'utf8' });
+    assert.equal(fail.status, 2);
+    assert.match(fail.stderr, /router id "smart-router" is listed under queue "a"/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
