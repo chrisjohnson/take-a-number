@@ -14,11 +14,24 @@
 //     caller releases the acquired lease when the request settles.
 //
 // A null leaseId (source 'degraded') means the daemon is unreachable: the
-// caller forwards without queueing (fail-open) and releases nothing.
+// caller forwards without queueing (fail-open) and releases nothing — with
+// ONE exception. A router alias must never reach the upstream: it is not a
+// model the upstream serves, so forwarding it unrewritten is a guaranteed
+// 400. On the degraded path an alias therefore carries the first candidate
+// from the proxy's router cache (source 'degraded', chosenModel set, so the
+// caller rewrites the body like any routed request), or throws
+// ROUTER_UNAVAILABLE when no fresh cache exists — fail CLOSED, because
+// guessing a model upstream cannot serve is worse than a clear 503. An
+// ordinary (non-alias) model keeps the fail-open behavior exactly.
+//
+// `routerCache` (optional; see lib/router-cache.js) is the daemon's alias ->
+// candidate list, cached while the daemon is reachable. Without it the
+// degraded path cannot tell an alias from an ordinary model and keeps the
+// historical fail-open for everything.
 
 import { TanError } from '../../client/index.mjs';
 
-export function createAdmitter({ client }) {
+export function createAdmitter({ client, routerCache }) {
   return async function admit({ model, instance, claimToken, session, shape, modality, signal } = {}) {
     if (signal?.aborted) throw new TanError('ABORTED', 'aborted before admitting');
     // Compliant path: claim a lease this (self-identified) client reserved. The
@@ -35,11 +48,11 @@ export function createAdmitter({ client }) {
       // Nothing claimable (static: already claimed; dynamic: missing/lapsed/wrong
       // token): fall through to the hard path, not double-acquire.
     }
-    return hardAdmit(client, { model, session, shape, modality, signal });
+    return hardAdmit(client, { model, session, shape, modality, signal, routerCache });
   };
 }
 
-async function hardAdmit(client, { model, session, shape, modality, signal }) {
+async function hardAdmit(client, { model, session, shape, modality, signal, routerCache }) {
   const fields = {
     model: model ?? undefined,
     kind: 'proxy',
@@ -59,7 +72,7 @@ async function hardAdmit(client, { model, session, shape, modality, signal }) {
   };
   const result = await client.acquire(fields);
   if (signal?.aborted) throw new TanError('ABORTED', 'aborted while admitting');
-  if (result.status === 'degraded') return { leaseId: null, source: 'degraded' };
+  if (result.status === 'degraded') return degradedDecision(model, routerCache);
   if (result.status === 'granted' || result.status === 'unlimited') {
     return { leaseId: result.leaseId, source: result.status, ...(typeof result.chosenModel === 'string' ? { chosenModel: result.chosenModel } : {}) };
   }
@@ -92,8 +105,32 @@ async function hardAdmit(client, { model, session, shape, modality, signal }) {
       w = await client.waitFor({ waiterId });
     }
     if (w.status === 'granted') return { leaseId: w.leaseId, source: 'acquire', queue, ...(typeof w.chosenModel === 'string' ? { chosenModel: w.chosenModel } : {}) };
-    if (w.status === 'degraded') return { leaseId: null, source: 'degraded' };
+    if (w.status === 'degraded') return degradedDecision(model, routerCache);
     if (w.status === 'cancelled') throw new TanError('CANCELLED', 'waiter was cancelled');
     // 'still-queued': the long-poll expired; loop and keep waiting.
   }
+}
+
+// The degraded (daemon-unreachable) decision. Fail-open forwards without
+// queueing — but only a CONCRETE, VALID model may be forwarded: a router
+// alias must never reach the upstream, because the upstream cannot serve it.
+//   - alias + fresh cached candidate list -> forward the first candidate
+//     (deterministic; the daemon is the one that balances, and it is down),
+//     flagged so the caller logs the fallback and rewrites the body.
+//   - alias + no fresh list -> fail CLOSED with ROUTER_UNAVAILABLE: the
+//     caller answers 503 and forwards nothing.
+//   - not a known alias -> today's fail-open, byte for byte.
+function degradedDecision(model, routerCache) {
+  if (routerCache === null || routerCache === undefined) return { leaseId: null, source: 'degraded' };
+  const resolved = routerCache.resolve(model);
+  if (resolved.status === 'ok') {
+    return { leaseId: null, source: 'degraded', chosenModel: resolved.model, degradedFallback: true };
+  }
+  if (resolved.status === 'stale') {
+    throw new TanError(
+      'ROUTER_UNAVAILABLE',
+      `router "${model}" is unavailable: the daemon is unreachable and the cached router configuration is stale or empty, so the request was NOT forwarded (a router alias must never reach the upstream)`,
+    );
+  }
+  return { leaseId: null, source: 'degraded' };
 }

@@ -165,6 +165,7 @@ dashboard's write routes change limits.
 | `--tcp HOST:PORT` | `TAN_TCP` | `127.0.0.1:4100` | daemon TCP fallback |
 | `--instance NAME` | `TAN_INSTANCE` | `tan-proxy` | identity the proxy registers under |
 | `--stall-ms MS` | `TAN_STALL_MS` | `900000` | kill a generation that sends no bytes for this long (`0` disables) |
+| `--router-cache-ms MS` | `TAN_ROUTER_CACHE_MS` | `300000` | how long the proxy's cached router config (alias → candidates) stays usable on the degraded path, when the daemon is unreachable and an alias must not be forwarded (see [proxy.md](proxy.md#behaviour)); `0` never trusts it — aliases fail closed |
 
 ## Client, CLI and plugins
 
