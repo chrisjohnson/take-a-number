@@ -122,20 +122,66 @@ function readBody(req) {
 // marks a request whose response will be an SSE token stream — the only kind
 // whose tokens (and prefill) the proxy can watch happen in real time.
 //
-// `conversation` is the fallback session key (below), computed in this same
-// parse pass — no extra pass over the body.
+// `conversation` is the fallback session key (below) and `shape` the
+// request-shape features (below), both computed in this same parse pass — no
+// extra pass over the body.
 function extractRequest(body) {
-  if (body === null || body.length === 0) return { model: null, stream: false, conversation: null };
+  if (body === null || body.length === 0) return { model: null, stream: false, conversation: null, shape: null, modality: null };
   try {
     const obj = JSON.parse(body.toString('utf8'));
+    const shape = shapeFeatures(obj);
     return {
       model: obj && typeof obj.model === 'string' && obj.model !== '' ? obj.model : null,
       stream: obj?.stream === true,
       conversation: conversationKey(obj),
+      shape,
+      // Only claim a modality when the body actually carries messages; a
+      // non-chat body (or an unparseable one) has no modality to report.
+      modality: shape === null || shape.messageCount === 0 ? null : (shape.hasImage ? 'image' : 'text'),
     };
   } catch {
-    return { model: null, stream: false, conversation: null };
+    return { model: null, stream: false, conversation: null, shape: null, modality: null };
   }
+}
+
+// Request-shape features for the router's audit trail, extracted in the SAME
+// parse pass as everything above — no extra pass over the body. Counts and
+// flags ONLY (character lengths, a message count, an image flag, two echoed
+// request params): never prompt text, message contents or anything reversible
+// — the audit stream lands on shared storage. Cheap by construction: one
+// shallow walk of the messages array and `.length` on strings; no deep walks,
+// no re-serialisation. The daemon records them verbatim on the `routed` event
+// and NEVER reads them: routing behaviour is identical with or without them.
+export function shapeFeatures(obj) {
+  if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const messages = Array.isArray(obj.messages) ? obj.messages : null;
+  let promptChars = 0;
+  let hasImage = false;
+  if (messages !== null) {
+    for (const m of messages) {
+      const content = m !== null && typeof m === 'object' ? m.content : undefined;
+      if (typeof content === 'string') {
+        promptChars += content.length;
+      } else if (Array.isArray(content)) {
+        for (const part of content) {
+          if (part === null || typeof part !== 'object') continue;
+          if (typeof part.text === 'string') promptChars += part.text.length;
+          if (part.type === 'image_url' || part.type === 'image') hasImage = true;
+        }
+      }
+    }
+  }
+  // The requested token cap, whichever spelling the caller used; null when
+  // absent or not a number. The reasoning effort likewise: null when absent
+  // or not a string/number. Both are echoed as given, never interpreted.
+  const maxTokens = Number.isFinite(obj.max_tokens)
+    ? obj.max_tokens
+    : Number.isFinite(obj.max_completion_tokens)
+      ? obj.max_completion_tokens
+      : null;
+  const effort = obj.reasoning_effort ?? obj.reasoningEffort;
+  const reasoningEffort = typeof effort === 'string' || typeof effort === 'number' ? effort : null;
+  return { promptChars, messageCount: messages === null ? 0 : messages.length, hasImage, maxTokens, reasoningEffort };
 }
 
 // Fallback conversation key for callers that carry no session metadata: most
@@ -305,7 +351,7 @@ export async function startProxy({
       if (!res.headersSent) res.writeHead(413, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ error: 'body_too_large' }));
     }
-    const { model, stream, conversation } = extractRequest(body);
+    const { model, stream, conversation, shape, modality } = extractRequest(body);
     // Self-identification, not a secret: the client's instance name (e.g. "web"),
     // matching the instance it registered with the take-a-number daemon.
     const instance = typeof req.headers['x-tan-client'] === 'string' ? req.headers['x-tan-client'] : null;
@@ -320,7 +366,11 @@ export async function startProxy({
       ? req.headers['x-tan-session']
       : conversation ?? undefined;
     try {
-      const decision = await admit({ model, instance, claimToken, session, signal: controller.signal });
+      // `shape`/`modality` ride the same admission call as the session: the
+      // daemon records the shape features verbatim on the `routed` audit event
+      // (the router classifier dataset) and the modality on the grant. Both
+      // are optional — an older proxy sends neither and nothing changes.
+      const decision = await admit({ model, instance, claimToken, session, shape, modality, signal: controller.signal });
       const leaseId = decision.leaseId;
       // Routed request: the daemon chose a concrete candidate for the router
       // alias the body carries. Rewrite that ONE field before forwarding, so

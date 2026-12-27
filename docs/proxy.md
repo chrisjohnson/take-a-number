@@ -70,6 +70,16 @@ Flags and environment variables: [configuration](configuration.md#proxy).
   daemon's affinity keeps the conversation on one candidate; different conversations differ.
   Compliant clients that send `session` themselves are untouched, and a body without a user
   message gets no key (each call decides fresh).
+- **Request-shape features.** In that same parse pass the proxy also extracts cheap
+  aggregate shape features of the request — `promptChars` (total content length, text
+  parts only), `messageCount`, `hasImage`, the requested `maxTokens` and
+  `reasoningEffort` — and rides them to the daemon on the admission call. The daemon
+  records them verbatim on the `routed` audit event (the dataset a future content-aware
+  router classifier trains on — they cannot be backfilled) and derives the grant's
+  `modality` (`text` vs `image`) from the same data. **Counts and flags only — never
+  prompt text or anything reversible**, because the audit stream lands on shared
+  storage. They are recorded, never read: the routing decision is identical with or
+  without them, and an older proxy that sends none keeps working unchanged.
 - **Fail-open.** Daemon unreachable → forward without queueing (logged).
 - **Abort.** A client that goes away while queued cancels its waiter. While forwarding, the
   upstream leg is destroyed and the lease released.

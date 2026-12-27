@@ -47,6 +47,7 @@ Responses are `{ id, ok: true, ...fields }`; errors are `{ id, ok: false, error:
 | `session`, `sessionTitle`, `turn` | which conversation the call belongs to. `session` may be proxy-derived for a caller that presents none: a `conv-` fingerprint of the conversation's first user message, so routed conversations keep their candidate across turns (see [proxy.md](proxy.md#behaviour)). |
 | `modality` | `text` · `image` · `embedding` · `other` |
 | `meta` | free-form object |
+| `shape` | optional request-shape features the [admission proxy](proxy.md) records for router decisions: `{ promptChars, messageCount, hasImage, maxTokens, reasoningEffort }` — counts and flags only, **never prompt text** (the audit stream lands on shared storage). Stored and audited verbatim on the `routed` event; never read by the routing decision. Absent for callers that present none (e.g. an older proxy). |
 
 ## Routers
 
@@ -61,8 +62,8 @@ this document:
   picked. The admission proxy rewrites the forwarded request body's single `model` field to
   it ([proxy.md](proxy.md)); other clients may ignore it.
 - **`routed`** audit event, written at decision time:
-  `{"event":"routed","router":"<id>","requested":"<alias>","chosen":"<model>","reason":"affinity|alternate|fixed|queue|router_error","session":"...","turn":N,"kind":"...","slotsFree":{"<queueId>":N,...}}`
-  — `session`/`turn`/`kind` are omitted when the acquire metadata did not carry them, and
+  `{"event":"routed","router":"<id>","requested":"<alias>","chosen":"<model>","reason":"affinity|alternate|fixed|queue|router_error","session":"...","turn":N,"kind":"...","shape":{"promptChars":N,"messageCount":N,"hasImage":bool,"maxTokens":N|null,"reasoningEffort":"..."|null},"slotsFree":{"<queueId>":N,...}}`
+  — `session`/`turn`/`kind`/`shape` are omitted when the acquire metadata did not carry them, and
   `slotsFree` snapshots the free slots of the candidate queues at decision time
   (`null` = unlimited).
 
@@ -108,4 +109,3 @@ a session that is gone → 410). `open` is bounded by the daemon's `--max-http-s
 The token is also accepted as `Authorization: Bearer <token>`, which is how a network
 client should send it. See [network.md](network.md) for the design and the session
 lifetime these routes need.
-
