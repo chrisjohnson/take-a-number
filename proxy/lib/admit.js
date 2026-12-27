@@ -19,7 +19,7 @@
 import { TanError } from '../../client/index.mjs';
 
 export function createAdmitter({ client }) {
-  return async function admit({ model, instance, claimToken, session, signal } = {}) {
+  return async function admit({ model, instance, claimToken, session, shape, modality, signal } = {}) {
     if (signal?.aborted) throw new TanError('ABORTED', 'aborted before admitting');
     // Compliant path: claim a lease this (self-identified) client reserved. The
     // daemon decides by the identity's capability — static admits by identity
@@ -35,11 +35,11 @@ export function createAdmitter({ client }) {
       // Nothing claimable (static: already claimed; dynamic: missing/lapsed/wrong
       // token): fall through to the hard path, not double-acquire.
     }
-    return hardAdmit(client, { model, session, signal });
+    return hardAdmit(client, { model, session, shape, modality, signal });
   };
 }
 
-async function hardAdmit(client, { model, session, signal }) {
+async function hardAdmit(client, { model, session, shape, modality, signal }) {
   const fields = {
     model: model ?? undefined,
     kind: 'proxy',
@@ -48,6 +48,14 @@ async function hardAdmit(client, { model, session, signal }) {
     // the daemon keeps a session's candidate within the router's TTL. Undefined
     // for callers that present none — the decision is then made fresh.
     ...(typeof session === 'string' && session !== '' ? { session } : {}),
+    // Request-shape features (counts and flags only — never prompt text) for
+    // the router's `routed` audit event: recorded verbatim, never read by the
+    // routing decision. Optional: an older proxy sends none, and the daemon
+    // treats their absence exactly like a present-but-empty record.
+    ...(shape !== null && shape !== undefined ? { shape } : {}),
+    // The grant's modality, derived from the same shape data ('text' or
+    // 'image'; the protocol's existing modality vocabulary). Optional.
+    ...(typeof modality === 'string' && modality !== '' ? { modality } : {}),
   };
   const result = await client.acquire(fields);
   if (signal?.aborted) throw new TanError('ABORTED', 'aborted while admitting');

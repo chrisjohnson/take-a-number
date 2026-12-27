@@ -412,6 +412,13 @@ export class Queues {
       modality: typeof fields.modality === 'string' && fields.modality !== '' ? fields.modality : null,
       meta: fields.meta !== null && typeof fields.meta === 'object' && !Array.isArray(fields.meta) ? fields.meta : null,
     };
+    // Request-shape features the admission proxy records for the router's
+    // classifier dataset (counts and flags only — never prompt text): an
+    // optional plain object, kept verbatim and audited on the `routed` event
+    // below. NEVER read by the routing decision — routing behaviour is
+    // identical with or without them. An older proxy sends none: `shape` is
+    // then null and the event simply omits the key.
+    const shape = fields.shape !== null && typeof fields.shape === 'object' && !Array.isArray(fields.shape) ? fields.shape : null;
 
     // Router alias? Decide the concrete candidate now, so the admission below
     // lands on that candidate's queue. Fail-open: a router that throws (or is
@@ -428,6 +435,7 @@ export class Queues {
         ...(base.session !== null ? { session: base.session } : {}),
         ...(base.turn !== null ? { turn: base.turn } : {}),
         ...(typeof fields.kind === 'string' && fields.kind !== '' ? { kind: fields.kind } : {}),
+        ...(shape !== null ? { shape } : {}),
       });
       let decision = null;
       let failed = false;

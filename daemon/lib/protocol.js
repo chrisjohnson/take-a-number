@@ -148,7 +148,7 @@ export function identityInfoFrom(msg) {
 }
 
 /** The acquire fields the daemon stores verbatim (metadata is never interpreted). */
-export const ACQUIRE_FIELDS = ['model', 'provider', 'kind', 'description', 'session', 'sessionTitle', 'turn', 'modality', 'meta'];
+export const ACQUIRE_FIELDS = ['model', 'provider', 'kind', 'description', 'session', 'sessionTitle', 'turn', 'modality', 'meta', 'shape'];
 
 export function pick(obj, keys) {
   const out = {};

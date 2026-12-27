@@ -224,6 +224,101 @@ test('the x-tan-session header never reaches the upstream', async () => {
   assert.equal(upstreamState.requests[0].headers['x-tan-session'], undefined);
 });
 
+// --- request-shape features on the wire (recorded, never read) ------------------------------
+
+test('the routed event carries the request-shape features of a plain-text request', async () => {
+  upstreamState.requests.length = 0;
+  const body = {
+    model: 'smart-router',
+    messages: [
+      { role: 'system', content: 'you are helpful' },
+      { role: 'user', content: 'explain the deploy script' },
+    ],
+    max_tokens: 256,
+    reasoning_effort: 'high',
+  };
+  const res = await viaProxy({ body, headers: { 'x-tan-session': 'sess-shape-text' } });
+  assert.equal(res.status, 200);
+  const line = routedFor('sess-shape-text').at(-1);
+  assert.ok(line !== undefined, 'the decision was audited');
+  assert.deepEqual(line.shape, {
+    promptChars: 'you are helpful'.length + 'explain the deploy script'.length,
+    messageCount: 2,
+    hasImage: false,
+    maxTokens: 256,
+    reasoningEffort: 'high',
+  });
+});
+
+test('a multi-part request with an image: text parts counted, image flagged', async () => {
+  upstreamState.requests.length = 0;
+  const body = {
+    model: 'smart-router',
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'what is in this picture?' },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+        { type: 'text', text: 'and this one?' },
+      ],
+    }],
+  };
+  const res = await viaProxy({ body, headers: { 'x-tan-session': 'sess-shape-image' } });
+  assert.equal(res.status, 200);
+  const line = routedFor('sess-shape-image').at(-1);
+  assert.ok(line !== undefined);
+  assert.deepEqual(line.shape, {
+    promptChars: 'what is in this picture?'.length + 'and this one?'.length,
+    messageCount: 1,
+    hasImage: true,
+    maxTokens: null,
+    reasoningEffort: null,
+  });
+});
+
+test('a request with none of the optional fields still routes (nulls, not invented values)', async () => {
+  upstreamState.requests.length = 0;
+  const body = { model: 'smart-router', messages: [{ role: 'user', content: 'hi' }] };
+  const res = await viaProxy({ body, headers: { 'x-tan-session': 'sess-shape-minimal' } });
+  assert.equal(res.status, 200);
+  const seen = JSON.parse(res.text).seenModel;
+  assert.ok(seen === 'one' || seen === 'two', `upstream saw "${seen}"`);
+  const line = routedFor('sess-shape-minimal').at(-1);
+  assert.ok(line !== undefined);
+  assert.deepEqual(line.shape, { promptChars: 2, messageCount: 1, hasImage: false, maxTokens: null, reasoningEffort: null });
+});
+
+test('a body without messages still routes: zeros recorded, no modality claimed', async () => {
+  upstreamState.requests.length = 0;
+  const res = await viaProxy({ body: { model: 'smart-router' }, headers: { 'x-tan-session': 'sess-shape-nomsg' } });
+  assert.equal(res.status, 200);
+  const line = routedFor('sess-shape-nomsg').at(-1);
+  assert.ok(line !== undefined);
+  assert.deepEqual(line.shape, { promptChars: 0, messageCount: 0, hasImage: false, maxTokens: null, reasoningEffort: null });
+  const grant = readAudit().filter((l) => l.event === 'granted' && l.session === 'sess-shape-nomsg').at(-1);
+  assert.ok(grant !== undefined);
+  assert.equal(grant.modality, null, 'no messages, no modality claim');
+});
+
+test('the grant carries the derived modality (text vs image)', async () => {
+  upstreamState.requests.length = 0;
+  await viaProxy({
+    body: { model: 'smart-router', messages: [{ role: 'user', content: 'hello' }] },
+    headers: { 'x-tan-session': 'sess-modality-text' },
+  });
+  const textGrant = readAudit().filter((l) => l.event === 'granted' && l.model === 'smart-router' && l.session === 'sess-modality-text').at(-1);
+  assert.ok(textGrant !== undefined, 'the hard-path acquire was audited');
+  assert.equal(textGrant.modality, 'text');
+
+  await viaProxy({
+    body: { model: 'smart-router', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }] },
+    headers: { 'x-tan-session': 'sess-modality-image' },
+  });
+  const imageGrant = readAudit().filter((l) => l.event === 'granted' && l.model === 'smart-router' && l.session === 'sess-modality-image').at(-1);
+  assert.ok(imageGrant !== undefined);
+  assert.equal(imageGrant.modality, 'image');
+});
+
 test('routed audit events carry the decision schema', () => {
   const routed = readAudit().filter((l) => l.event === 'routed');
   assert.ok(routed.length >= 3, 'the decisions above were audited');
@@ -234,6 +329,10 @@ test('routed audit events carry the decision schema', () => {
     assert.ok(['affinity', 'alternate', 'fixed', 'queue', 'router_error'].includes(line.reason));
     assert.ok(typeof line.chosen === 'string' && line.chosen !== '');
     assert.ok(line.slotsFree !== null && typeof line.slotsFree === 'object');
+    // Every request above went through the proxy, so every decision carries
+    // the shape features — counts and flags only, exactly the five keys.
+    assert.ok(line.shape !== null && typeof line.shape === 'object', 'the proxy recorded the shape');
+    assert.deepEqual(Object.keys(line.shape).sort(), ['hasImage', 'maxTokens', 'messageCount', 'promptChars', 'reasoningEffort']);
     // session/turn/kind: present when the acquire carried them, absent when not.
     for (const key of ['session', 'turn', 'kind']) {
       if (line[key] !== undefined) assert.ok(true);

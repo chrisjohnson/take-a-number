@@ -96,6 +96,25 @@ test('hard acquire granted / unlimited / degraded', async () => {
   assert.equal((await degraded({ model: 'm' })).source, 'degraded');
 });
 
+test('the hard acquire carries shape and modality when the proxy extracted them', async () => {
+  const client = fakeClient({ acquire: () => ({ status: 'granted', leaseId: 'A', queue: 'q' }) });
+  const admit = createAdmitter({ client });
+  const shape = { promptChars: 12, messageCount: 2, hasImage: false, maxTokens: 256, reasoningEffort: 'high' };
+  await admit({ model: 'smart-router', session: 's1', shape, modality: 'text' });
+  assert.deepEqual(client.calls.acquire[0].shape, shape, 'the features ride the same acquire call as the session');
+  assert.equal(client.calls.acquire[0].modality, 'text');
+  assert.equal(client.calls.acquire[0].session, 's1');
+});
+
+test('no shape/modality presented: the acquire fields are unchanged (older proxy)', async () => {
+  const client = fakeClient();
+  const admit = createAdmitter({ client });
+  await admit({ model: 'm' });
+  assert.equal('shape' in client.calls.acquire[0], false);
+  assert.equal('modality' in client.calls.acquire[0], false);
+  assert.deepEqual(Object.keys(client.calls.acquire[0]).sort(), ['description', 'kind', 'model']);
+});
+
 test('hard queued: waits through a still-queued tick, then grants', async () => {
   const client = fakeClient({
     acquire: () => ({ status: 'queued', waiterId: 'W1', queue: 'q', position: 1 }),

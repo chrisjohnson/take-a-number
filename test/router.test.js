@@ -187,6 +187,49 @@ test('a router never changes what a non-router request does', () => {
   assert.equal(events.some((e) => e.type === 'routed'), false);
 });
 
+// --- request-shape features on the routed event (recorded, never read) --------------------
+
+test('the routed event carries the acquire\'s shape features verbatim', () => {
+  const { q, events } = world({ routers: [ROUTER({ policy: { type: 'fixed', ttlMinutes: 5 } })] });
+  const shape = { promptChars: 42, messageCount: 3, hasImage: true, maxTokens: 128, reasoningEffort: 'high' };
+  q.acquire({ identityId: 'i1', model: 'smart', session: 's1', kind: 'proxy', shape });
+  const routed = events.find((e) => e.type === 'routed');
+  assert.deepEqual(routed.shape, shape, 'counts and flags recorded exactly as sent');
+});
+
+test('an acquire without shape keeps working and the event omits the key (older proxy)', () => {
+  const { q, events } = world({ routers: [ROUTER({ policy: { type: 'fixed', ttlMinutes: 5 } })] });
+  const res = q.acquire({ identityId: 'i1', model: 'smart', session: 's1', kind: 'proxy' });
+  assert.equal(res.status, 'granted');
+  assert.equal(res.chosenModel, 'one', 'the decision is unchanged');
+  const routed = events.find((e) => e.type === 'routed');
+  assert.equal('shape' in routed, false, 'no shape key when the caller presented none');
+});
+
+test('shape features never change the routing decision', () => {
+  const shape = { promptChars: 999, messageCount: 7, hasImage: true, maxTokens: 1, reasoningEffort: 'low' };
+  for (const policy of [{ type: 'fixed', ttlMinutes: 5 }, { type: 'alternate', ttlMinutes: 30 }]) {
+    const withShape = world({ routers: [ROUTER({ policy })] });
+    const without = world({ routers: [ROUTER({ policy })] });
+    const a = withShape.q.acquire({ identityId: 'i1', model: 'smart', shape });
+    const b = without.q.acquire({ identityId: 'i1', model: 'smart' });
+    assert.equal(a.chosenModel, b.chosenModel, `same candidate for ${policy.type}`);
+    const ra = withShape.events.find((e) => e.type === 'routed');
+    const rb = without.events.find((e) => e.type === 'routed');
+    assert.equal(ra.reason, rb.reason);
+    assert.deepEqual(ra.slotsFree, rb.slotsFree);
+  }
+});
+
+test('a malformed shape field is treated as absent', () => {
+  const { q, events } = world({ routers: [ROUTER()] });
+  q.acquire({ identityId: 'i1', model: 'smart', shape: ['not', 'an', 'object'] });
+  q.acquire({ identityId: 'i2', model: 'smart', shape: 'nope' });
+  for (const routed of events.filter((e) => e.type === 'routed')) {
+    assert.equal('shape' in routed, false);
+  }
+});
+
 // --- the persisted state file -------------------------------------------------------
 
 test('affinity and parity persist to the state file and load back', () => {
