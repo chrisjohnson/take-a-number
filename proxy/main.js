@@ -14,8 +14,9 @@ import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { TanClient } from '../client/index.mjs';
+import { TanClient, TanError } from '../client/index.mjs';
 import { createAdmitter } from './lib/admit.js';
+import { createRouterCache, DEFAULT_ROUTER_CACHE_TTL_MS } from './lib/router-cache.js';
 import { createTokenCounter } from './lib/sse-tokens.js';
 import { createProgressReporter } from './lib/progress.js';
 import { createUsageTap } from './lib/usage-tap.js';
@@ -38,6 +39,7 @@ const STRIP = new Set([
 
 function parseArgs(argv) {
   const envStall = process.env.TAN_STALL_MS === undefined || process.env.TAN_STALL_MS === '' ? NaN : Number(process.env.TAN_STALL_MS);
+  const envRouterCache = process.env.TAN_ROUTER_CACHE_MS === undefined || process.env.TAN_ROUTER_CACHE_MS === '' ? NaN : Number(process.env.TAN_ROUTER_CACHE_MS);
   const args = {
     upstream: process.env.TAN_UPSTREAM || '127.0.0.1:4000',
     listen: process.env.TAN_LISTEN || '127.0.0.1:4140',
@@ -45,6 +47,7 @@ function parseArgs(argv) {
     tcp: process.env.TAN_TCP || '127.0.0.1:4100',
     instance: process.env.TAN_INSTANCE || 'tan-proxy',
     stallMs: Number.isFinite(envStall) && envStall >= 0 ? envStall : STALL_MS,
+    routerCacheMs: Number.isFinite(envRouterCache) && envRouterCache >= 0 ? envRouterCache : DEFAULT_ROUTER_CACHE_TTL_MS,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -59,6 +62,10 @@ function parseArgs(argv) {
     else if (key === '--stall-ms') {
       const ms = Number(value);
       args.stallMs = Number.isFinite(ms) && ms >= 0 ? ms : STALL_MS;
+      i += 1;
+    } else if (key === '--router-cache-ms') {
+      const ms = Number(value);
+      args.routerCacheMs = Number.isFinite(ms) && ms >= 0 ? ms : DEFAULT_ROUTER_CACHE_TTL_MS;
       i += 1;
     } else {
       process.stderr.write(`take-a-number proxy: unknown argument: ${key}\n`);
@@ -82,6 +89,11 @@ number in the daemon's queue. Flag > environment variable > default.
   --instance NAME       identity the proxy registers  $TAN_INSTANCE  (default tan-proxy)
   --stall-ms MS         kill a generation that sends  $TAN_STALL_MS   (default 900000 = 15 min,
                         no bytes for this long                         0 disables)
+  --router-cache-ms MS  how long the cached router  $TAN_ROUTER_CACHE_MS
+                        config (alias -> candidates) stays
+                        usable on the degraded path
+                        (default 300000 = 5 min; 0 = never
+                        trusted, aliases fail closed)
 `;
 
 function splitHostPort(value, fallbackPort) {
@@ -325,15 +337,24 @@ function health(res, { degraded, startedAt }) {
 }
 
 export async function startProxy({
-  upstream, listen, sock, tcp, instance, stallMs = STALL_MS,
+  upstream, listen, sock, tcp, instance, stallMs = STALL_MS, routerCacheMs = DEFAULT_ROUTER_CACHE_TTL_MS,
   client = new TanClient({ sock, tcp, harness: 'tan-proxy', instance, degradedAfterMs: 500 }),
 } = {}) {
   const up = splitHostPort(upstream, 4000);
   const agent = new http.Agent({ keepAlive: true });
-  const admit = createAdmitter({ client });
+  // The daemon's router config (alias -> candidates), cached while the daemon
+  // is reachable: the degraded path needs it to keep the invariant that a
+  // router alias never reaches the upstream (see lib/router-cache.js).
+  const routerCache = createRouterCache({ client, ttlMs: routerCacheMs });
+  const admit = createAdmitter({ client, routerCache });
   const startedAt = Date.now();
 
   await client.connect();
+  // Refresh on every successful daemon contact: now, on each (re)register,
+  // and periodically while connected (an unref'd interval at half the TTL).
+  void routerCache.refresh();
+  client.on('registered', () => { void routerCache.refresh(); });
+  routerCache.start();
 
   const server = createServer(async (req, res) => {
     if (req.method === 'GET' && (req.url === '/healthz' || req.url === '/health')) {
@@ -373,6 +394,14 @@ export async function startProxy({
       // are optional — an older proxy sends neither and nothing changes.
       const decision = await admit({ model, instance, claimToken, session, shape, modality, signal: controller.signal });
       const leaseId = decision.leaseId;
+      // Degraded + router alias: the daemon is down, so there is no decision
+      // to rewrite with — but an alias must never reach the upstream. The
+      // admitter resolved a cached candidate instead (or threw
+      // ROUTER_UNAVAILABLE, below). Make the fallback visible in the log.
+      if (decision.degradedFallback === true && typeof decision.chosenModel === 'string') {
+        // eslint-disable-next-line no-console
+        console.error(`take-a-number proxy: daemon unreachable — router alias "${model}" forwarded to cached candidate "${decision.chosenModel}" (no queueing; an alias must never reach the upstream)`);
+      }
       // Routed request: the daemon chose a concrete candidate for the router
       // alias the body carries. Rewrite that ONE field before forwarding, so
       // the upstream sees the model the lease landed on.
@@ -431,8 +460,11 @@ export async function startProxy({
       });
     } catch (error) {
       if (error?.code === 'ABORTED') return; // client went away; nothing left to send
-      if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'proxy_error', message: String(error?.message ?? error) }));
+      // A router alias with no fresh cached candidate list: fail CLOSED with
+      // a clear 503. Forwarding the alias would guarantee an upstream 400.
+      const routerUnavailable = error instanceof TanError && error.code === 'ROUTER_UNAVAILABLE';
+      if (!res.headersSent) res.writeHead(routerUnavailable ? 503 : 502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: routerUnavailable ? 'router_unavailable' : 'proxy_error', message: String(error?.message ?? error) }));
     }
   });
 
@@ -449,8 +481,10 @@ export async function startProxy({
   return {
     server,
     client,
+    routerCache,
     close: () => new Promise((resolve) => {
       agent.destroy();
+      routerCache.stop();
       client.close();
       server.close(() => resolve());
     }),

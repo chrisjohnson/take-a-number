@@ -80,7 +80,15 @@ Flags and environment variables: [configuration](configuration.md#proxy).
   prompt text or anything reversible**, because the audit stream lands on shared
   storage. They are recorded, never read: the routing decision is identical with or
   without them, and an older proxy that sends none keeps working unchanged.
-- **Fail-open.** Daemon unreachable → forward without queueing (logged).
+- **Fail-open.** Daemon unreachable → forward without queueing (logged). The one
+  exception is the invariant **a router alias never reaches the upstream**: an alias is
+  not a model the upstream serves, so forwarding it unrewritten is a guaranteed 400.
+  While the daemon is reachable the proxy caches its router config (alias → candidates,
+  from `status`/`/api/status`, `--router-cache-ms`, default 5 min) and, on the degraded
+  path, forwards the **first cached candidate** for a requested alias (logged, body
+  rewritten like any routed request). With no fresh cached list for that alias the proxy
+  **fails closed**: a 503 `router_unavailable` and nothing forwarded. An ordinary model
+  keeps the plain fail-open behavior exactly.
 - **Abort.** A client that goes away while queued cancels its waiter. While forwarding, the
   upstream leg is destroyed and the lease released.
 - **Watchdog.** A held lease whose response produces **no bytes for 15 minutes** (a wedged
