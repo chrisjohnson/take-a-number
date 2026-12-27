@@ -40,7 +40,7 @@ protocol request and answers with the same fields, so a client can be written ag
 | `/api/lease/open` | `harness`, `instance`, `pid`, `host`, `user`, `version`, `capability` | `{ identityId }` — opens a session |
 | `/api/lease/acquire` | `identityId` + the [call metadata](protocol.md#call-metadata) | `{ status: 'granted' \| 'queued' \| 'unlimited', ... }`, same as `acquire` |
 | `/api/lease/wait` | `identityId`, `waiterId`, `timeoutMs` | long-poll, ≤ 25 s, same as `wait` |
-| `/api/lease/release` | `identityId`, `leaseId`, `reason?` | `{ released }` |
+| `/api/lease/release` | `identityId`, `leaseId`, `reason?`, `tokensOut?`, `finishReason?` | `{ released }` |
 | `/api/lease/cancel` | `identityId`, `waiterId` | `{ cancelled }` |
 | `/api/lease/close` | `identityId` | `{ released, cancelled }` — ends the session now |
 

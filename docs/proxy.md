@@ -106,3 +106,25 @@ deltas). Servers emit one chunk per token, so this is an approximation by design
 that batches several tokens per chunk reads low. Non-streaming requests and calls that do
 not go through the proxy report nothing, and telemetry is fire-and-forget: it can never
 block or fail a call.
+
+## Outcome proxies
+
+Throughput says how fast a call ran; it does not say how much work the time bought. So
+the proxy also reads each completed response's **outcome** and sends it to the daemon on
+the release it already makes: `tokensOut` — the generated token count — and `finishReason`
+(a short enum like `stop`, never content). With `runMs` on the same `released` audit
+event, that is tokens/second per call for free, and it separates "this box is slower"
+from "this box was worse": the same model on a slower GPU produces the same `tokensOut`
+in more milliseconds.
+
+- **Streaming:** the SSE watcher already parses every chunk for the throughput graph.
+  The exact count comes from the upstream's `usage.completion_tokens` when it sends one
+  (the usage trailer); without it, the chunk count stands in. No second parser: the same
+  parse that counts tokens reads these two fields.
+- **Non-streaming:** the response JSON is tapped once (a bounded copy of the bytes being
+  piped anyway, 4 MiB cap) and parsed once at settle for `usage.completion_tokens` and
+  `choices[0].finish_reason`.
+- **Neither available → nothing.** `tokensOut`/`finishReason` are optional fields on the
+  release; when the outcome is unobservable the release carries neither and the `released`
+  event is exactly what an older proxy produced. Counts and enums only — response text is
+  never kept, and the fields are recorded verbatim, never read by any routing decision.

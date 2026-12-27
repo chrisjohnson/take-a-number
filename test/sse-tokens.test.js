@@ -49,6 +49,47 @@ test('a runaway line with no newline is dropped, not buffered forever', () => {
   assert.equal(counter.push(chunk({ content: 'ok' })), 1, 'the counter recovers');
 });
 
+// --- outcome (tokensOut / finishReason): the SAME parse, two more fields -----
+
+const usageTrailer = (completionTokens) => `data: ${JSON.stringify({ choices: [], usage: { completion_tokens: completionTokens } })}\n\n`;
+const finishChunk = (reason) => chunk({}, { finish_reason: reason });
+
+test('the usage trailer is the exact generated count, even when it disagrees with the chunk count', () => {
+  const counter = createTokenCounter();
+  counter.push(chunk({ content: 'a' }) + chunk({ content: 'b' }));
+  counter.push(usageTrailer(42));
+  assert.deepEqual(counter.outcome(), { tokensOut: 42, finishReason: null }, 'usage wins over the 2 counted chunks');
+});
+
+test('without a usage trailer the chunk count stands in', () => {
+  const counter = createTokenCounter();
+  counter.push(chunk({ role: 'assistant', content: '' }) + chunk({ content: 'a' }) + chunk({ content: 'b' }) + chunk({ content: 'c' }) + 'data: [DONE]\n\n');
+  assert.deepEqual(counter.outcome(), { tokensOut: 3, finishReason: null }, 'the preamble and [DONE] are not tokens');
+});
+
+test('the finish chunk\'s reason is captured from the same parse', () => {
+  const counter = createTokenCounter();
+  counter.push(chunk({ content: 'a' }) + finishChunk('stop') + usageTrailer(1));
+  assert.deepEqual(counter.outcome(), { tokensOut: 1, finishReason: 'stop' });
+});
+
+test('a stream that said nothing reports a null outcome', () => {
+  const counter = createTokenCounter();
+  counter.push('data: [DONE]\n\n' + finishChunk('length'));
+  assert.deepEqual(counter.outcome(), { tokensOut: null, finishReason: 'length' }, 'no tokens, but a reason was seen');
+  const silent = createTokenCounter();
+  assert.deepEqual(silent.outcome(), { tokensOut: null, finishReason: null });
+});
+
+test('a garbage usage value is ignored, and an over-long reason is clamped', () => {
+  const counter = createTokenCounter();
+  counter.push(`data: ${JSON.stringify({ choices: [], usage: { completion_tokens: 'lots' } })}\n\n`);
+  counter.push(finishChunk('x'.repeat(100)));
+  const outcome = counter.outcome();
+  assert.equal(outcome.tokensOut, null, 'a non-integer count is not invented');
+  assert.equal(outcome.finishReason.length, 64, 'the enum is clamped, never trusted raw');
+});
+
 // --- progress reporter ---------------------------------------------------------
 
 function fakeClient() {

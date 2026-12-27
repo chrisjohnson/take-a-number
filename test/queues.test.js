@@ -477,3 +477,51 @@ test('httpSessionCount counts only the sessions opened over HTTP', () => {
   queues.identityDown('h1');
   assert.equal(queues.httpSessionCount(), 1);
 });
+
+// --- release outcome (tokensOut / finishReason) -------------------------------
+// The proxy reads the completed response's outcome and rides it to the daemon on
+// the release. Optional and additive: a release without it produces exactly the
+// event it always did, and the fields are never read by any routing decision.
+
+test('a release with an outcome audits tokensOut and finishReason verbatim', () => {
+  const { queues, events } = make();
+  const a = queues.acquire({ identityId: 'i1', model: 'small-dense' });
+  assert.equal(queues.release(a.lease.id, 'released', { tokensOut: 123, finishReason: 'stop' }), true);
+  const released = events.find((e) => e.type === 'released');
+  assert.equal(released.tokensOut, 123);
+  assert.equal(released.finishReason, 'stop');
+  assert.ok(released.runMs >= 0, 'the duration is still there — tokens/sec is the pair');
+});
+
+test('a release without an outcome is byte-identical to before (backward compat)', () => {
+  const { queues, events } = make();
+  const a = queues.acquire({ identityId: 'i1', model: 'small-dense' });
+  assert.equal(queues.release(a.lease.id), true);
+  const released = events.find((e) => e.type === 'released');
+  assert.equal('tokensOut' in released, false, 'the key is absent, not null');
+  assert.equal('finishReason' in released, false);
+});
+
+test('an invalid outcome is dropped, never invented', () => {
+  const { queues, events } = make();
+  const a = queues.acquire({ identityId: 'i1', model: 'small-dense' });
+  queues.release(a.lease.id, 'released', { tokensOut: -5, finishReason: 42 });
+  const released = events.find((e) => e.type === 'released');
+  assert.equal('tokensOut' in released, false, 'a negative count is not audited');
+  assert.equal('finishReason' in released, false, 'a non-string reason is not audited');
+  const b = queues.acquire({ identityId: 'i2', model: 'small-dense' });
+  queues.release(b.lease.id, 'released', { tokensOut: 0, finishReason: 'x'.repeat(200) });
+  const second = events.filter((e) => e.type === 'released')[1];
+  assert.equal(second.tokensOut, 0, 'zero is a valid count');
+  assert.equal(second.finishReason.length, 64, 'the enum is clamped');
+});
+
+test('an unlimited (unmapped) lease carries the outcome too', () => {
+  const { queues, events } = make();
+  const result = queues.acquire({ identityId: 'i1', model: 'deepseek-flash' });
+  queues.release(result.lease.id, 'released', { tokensOut: 7, finishReason: 'length' });
+  const released = events.find((e) => e.type === 'released');
+  assert.equal(released.unlimited, true);
+  assert.equal(released.tokensOut, 7);
+  assert.equal(released.finishReason, 'length');
+});

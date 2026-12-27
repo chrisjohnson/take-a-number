@@ -16,6 +16,21 @@ const nowMs = () => Date.now();
 
 const DESC_MAX = 160;
 
+// A release may carry the response's outcome (the admission proxy reads it off
+// the completed response): the generated token count and the finish reason.
+// Counts and a short enum only — never response text. Validated here so every
+// transport (socket, HTTP lease routes) gets the same rules.
+const FINISH_REASON_MAX = 64;
+
+function sanitizeOutcome(outcome) {
+  const source = outcome !== null && typeof outcome === 'object' ? outcome : {};
+  const { tokensOut, finishReason } = source;
+  return {
+    tokensOut: Number.isInteger(tokensOut) && tokensOut >= 0 ? tokensOut : null,
+    finishReason: typeof finishReason === 'string' && finishReason !== '' ? finishReason.slice(0, FINISH_REASON_MAX) : null,
+  };
+}
+
 /** A private copy of a router definition (Queues never shares the caller's object). */
 function cloneRouter(router) {
   return {
@@ -582,11 +597,15 @@ export class Queues {
     return true;
   }
 
-  release(leaseId, reason = 'released') {
+  release(leaseId, reason = 'released', outcome = null) {
     const lease = this.leases.get(leaseId);
     if (lease === undefined || lease.released) return false;
     lease.released = true;
     this.leases.delete(leaseId);
+    // The outcome rides the `released` event verbatim when present (optional:
+    // an older proxy sends none, and the event simply omits the keys). Counts
+    // and a short enum only; NEVER read by any routing decision.
+    const { tokensOut, finishReason } = sanitizeOutcome(outcome);
     for (const [wid, grant] of this.grants) {
       if (grant.leaseId === leaseId) this.grants.delete(wid);
     }
@@ -613,12 +632,14 @@ export class Queues {
         waitedMs: Math.max(0, Number(lease.waitedMs ?? 0)),
         reason,
         ...(lease.tokens > 0 ? { tokens: lease.tokens } : {}),
+        ...(tokensOut !== null ? { tokensOut } : {}),
+        ...(finishReason !== null ? { finishReason } : {}),
         active: bucket.active.size,
         limit: bucket.limit === Infinity ? null : bucket.limit,
       });
       this.drain(lease.queue);
     } else {
-      this.onEvent('released', { ...this.#leaseFields(lease), queue: null, unlimited: true, runMs: Math.max(0, this.now() - lease.startedAt), reason, active: 0, limit: null });
+      this.onEvent('released', { ...this.#leaseFields(lease), queue: null, unlimited: true, runMs: Math.max(0, this.now() - lease.startedAt), reason, ...(tokensOut !== null ? { tokensOut } : {}), ...(finishReason !== null ? { finishReason } : {}), active: 0, limit: null });
     }
     return true;
   }

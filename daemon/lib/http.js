@@ -238,7 +238,9 @@ export function httpHandler({ queues, audit, feed, version, uptimeMs, persistCon
         leaseSession(payload);
         if (typeof payload.leaseId !== 'string') throw new TanError('BAD_REQUEST', 'release needs a leaseId');
         const reason = typeof payload.reason === 'string' && payload.reason !== '' ? payload.reason : 'released';
-        return respond({ released: queues.release(payload.leaseId, reason) });
+        // Optional outcome fields (generated-token count / finish reason) pass
+        // through to the same verbatim audit as the socket route; Queues validates.
+        return respond({ released: queues.release(payload.leaseId, reason, { tokensOut: payload.tokensOut, finishReason: payload.finishReason }) });
       }
       case 'cancel': {
         leaseSession(payload);

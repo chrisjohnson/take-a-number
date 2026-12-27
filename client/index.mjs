@@ -44,6 +44,23 @@ export function deriveUser(getUserInfo) {
   }
 }
 
+// The outcome fields a release may carry: `tokensOut` (generated token count —
+// the upstream's `usage.completion_tokens`, or the counted SSE stream) and
+// `finishReason` (a short enum, never content). Optional and additive: callers
+// that pass nothing send exactly what they sent before, and an older daemon
+// ignores fields it does not know. Invalid values are dropped here (the daemon
+// validates again — never trust one side or the other alone).
+const FINISH_REASON_MAX = 64;
+
+function releaseOutcomeFields(outcome) {
+  if (outcome === null || typeof outcome !== 'object') return {};
+  const { tokensOut, finishReason } = outcome;
+  return {
+    ...(Number.isInteger(tokensOut) && tokensOut >= 0 ? { tokensOut } : {}),
+    ...(typeof finishReason === 'string' && finishReason !== '' ? { finishReason: finishReason.slice(0, FINISH_REASON_MAX) } : {}),
+  };
+}
+
 export class TanClient {
   /**
    * @param {object} opts
@@ -324,11 +341,18 @@ export class TanClient {
     }
   }
 
-  release(leaseId, reason) {
+  release(leaseId, reason, outcome = null) {
     if (leaseId === null || leaseId === undefined) return;
     // Optional reason (e.g. the proxy's "watchdog") rides the release so the
     // daemon audits it; omitted keeps the daemon's default "released".
-    this.#send({ type: 'release', leaseId, ...(typeof reason === 'string' && reason !== '' ? { reason } : {}) }).catch(() => {});
+    this.#send({
+      type: 'release',
+      leaseId,
+      ...(typeof reason === 'string' && reason !== '' ? { reason } : {}),
+      // Optional outcome (the proxy's generated-token count / finish reason):
+      // audited verbatim on the `released` event; absent when unobservable.
+      ...releaseOutcomeFields(outcome),
+    }).catch(() => {});
   }
 
   /**
@@ -656,9 +680,9 @@ export class TanHttpClient {
     }
   }
 
-  release(leaseId, reason) {
+  release(leaseId, reason, outcome = null) {
     if (leaseId === null || leaseId === undefined) return;
-    this.#call('/api/lease/release', { leaseId, ...(typeof reason === 'string' && reason !== '' ? { reason } : {}) }, this.requestTimeoutMs).catch(() => {});
+    this.#call('/api/lease/release', { leaseId, ...(typeof reason === 'string' && reason !== '' ? { reason } : {}), ...releaseOutcomeFields(outcome) }, this.requestTimeoutMs).catch(() => {});
   }
 
   cancel(waiterId) {

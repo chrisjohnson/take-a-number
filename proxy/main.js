@@ -18,6 +18,7 @@ import { TanClient } from '../client/index.mjs';
 import { createAdmitter } from './lib/admit.js';
 import { createTokenCounter } from './lib/sse-tokens.js';
 import { createProgressReporter } from './lib/progress.js';
+import { createUsageTap } from './lib/usage-tap.js';
 
 const BODY_CAP = 64 * 1024 * 1024;
 // A held lease whose response produces no bytes for this long is a hung
@@ -385,6 +386,12 @@ export async function startProxy({
       // An unmapped model (source 'unlimited') has no queue to chart.
       const progress = stream && decision.source !== 'unlimited' ? createProgressReporter({ client, leaseId }) : null;
       let counter = null;
+      // Outcome tap for NON-streaming (JSON) responses: a bounded copy of the
+      // bytes the proxy is piping anyway, parsed once at settle for
+      // `usage.completion_tokens` / `finish_reason`. Gated on a live lease:
+      // with no lease there is no release to carry an outcome (fail-open path
+      // stays byte-identical to before). Counts and enums only — never text.
+      let tap = null;
       progress?.prefill();
       await forward(req, res, body, { ...up, agent }, {
         signal: controller.signal,
@@ -397,19 +404,29 @@ export async function startProxy({
           const plain = !upstreamRes.headers['content-encoding'] || upstreamRes.headers['content-encoding'] === 'identity';
           if (progress !== null && sse && plain) {
             counter = createTokenCounter();
+          } else if (!sse && plain && leaseId) {
+            tap = createUsageTap();
           }
         },
         onData: (chunk) => {
-          if (counter === null) return;
-          const count = counter.push(chunk);
-          if (count > 0) progress.tokens(count);
+          if (counter !== null) {
+            const count = counter.push(chunk);
+            if (count > 0) progress.tokens(count);
+          } else if (tap !== null) {
+            tap.push(chunk);
+          }
         },
         onSettled: ({ stalled }) => {
           // Flush pending tokens first: same socket as the release, so ordered.
           progress?.close();
+          // What the response said about its own outcome: the streaming counter's
+          // tally (exact `usage` when the upstream sent one, else chunk count),
+          // or the one parse of a non-streaming JSON body. Null when neither is
+          // available — absence is normal and the release simply omits the fields.
+          const outcome = counter !== null ? counter.outcome() : tap !== null ? tap.outcome() : null;
           // A watchdog kill releases with its own reason so the audit can tell
           // a hung-generation abort from a normal settle.
-          if (leaseId) client.release(leaseId, stalled ? 'watchdog' : undefined);
+          if (leaseId) client.release(leaseId, stalled ? 'watchdog' : undefined, outcome);
         },
       });
     } catch (error) {
