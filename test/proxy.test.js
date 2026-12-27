@@ -85,6 +85,50 @@ before(async () => {
             }
           }, 15);
         }, upstreamState.prefillMs ?? 300);
+      } else if (upstreamState.mode === 'json-usage') {
+        // a non-streaming completion carrying the outcome the proxy reports
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          choices: [{ index: 0, message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 9, completion_tokens: 123, total_tokens: 132 },
+        }));
+      } else if (upstreamState.mode === 'sse-usage') {
+        // a stream whose usage trailer DISAGREES with the chunk count: the exact
+        // count must win, and the finish chunk's reason must be read
+        const frame = (delta, extra) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, ...extra }] })}\n\n`;
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(frame({ role: 'assistant', content: '' }));
+        setTimeout(() => {
+          let n = 0;
+          const timer = setInterval(() => {
+            n += 1;
+            res.write(frame({ content: `t${n}` }));
+            if (n === 4) {
+              clearInterval(timer);
+              res.write(frame({}, { finish_reason: 'stop' }));
+              res.write(`data: ${JSON.stringify({ choices: [], usage: { completion_tokens: 42 } })}\n\n`);
+              res.write('data: [DONE]\n\n');
+              res.end();
+            }
+          }, 5);
+        }, 10);
+      } else if (upstreamState.mode === 'sse-plain') {
+        // a stream with NO usage trailer and no finish reason: the counted
+        // chunks stand in for the token count
+        const frame = (delta) => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`;
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        setTimeout(() => {
+          let n = 0;
+          const timer = setInterval(() => {
+            n += 1;
+            res.write(frame({ content: `t${n}` }));
+            if (n === 3) {
+              clearInterval(timer);
+              res.write('data: [DONE]\n\n');
+              res.end();
+            }
+          }, 5);
+        }, 10);
       } else if (upstreamState.mode === 'error') {
         res.writeHead(500, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: 'boom' }));
@@ -134,6 +178,17 @@ async function viaProxy({ body, headers = {}, method = 'POST', path = '/v1/chat/
 }
 
 const gpuA = (snap) => snap.queues.find((q) => q.id === 'gpu-a');
+
+// Wait until the daemon has processed the proxy's release (fire-and-forget on
+// the client side), so the `released` audit line is readable.
+async function waitForSlotFree() {
+  for (let i = 0; i < 60; i += 1) {
+    if (gpuA(queues.snapshot()).active.length === 0) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+const lastReleased = () => readAuditLines().filter((l) => l.event === 'released').at(-1);
 
 // Read every audit event the in-process daemon has recorded (JSONL, per day).
 function readAuditLines() {
@@ -283,6 +338,9 @@ test('a streamed response reports prefill, then tokens, and the lease records it
   assert.equal(snap.throughput.total - before, 4, 'four content chunks = four tokens; the preamble, usage and [DONE] are not');
   const released = readAuditLines().filter((l) => l.event === 'released').at(-1);
   assert.equal(released.tokens, 4);
+  // The usage trailer rides the release as the exact outcome — here it agrees
+  // with the counted chunks, so both say 4.
+  assert.equal(released.tokensOut, 4);
   upstreamState.mode = 'echo';
 });
 
@@ -305,6 +363,47 @@ test('a non-streaming request reports nothing (and still works)', async () => {
   const res = await viaProxy({ body: { model: 'small-dense', messages: [] } });
   assert.equal(res.status, 200);
   assert.equal(gpuA(queues.snapshot()).throughput.total, before);
+  // Backward compat: a response that carries no outcome produces exactly the
+  // release event it always did — the keys are absent, not null.
+  await waitForSlotFree();
+  const released = lastReleased();
+  assert.equal('tokensOut' in released, false);
+  assert.equal('finishReason' in released, false);
+});
+
+test('a non-streaming response with usage reports tokensOut and finishReason on the release', async () => {
+  upstreamState.mode = 'json-usage';
+  const res = await viaProxy({ body: { model: 'small-dense', messages: [] } });
+  assert.equal(res.status, 200);
+  await waitForSlotFree();
+  const released = lastReleased();
+  assert.equal(released.tokensOut, 123, 'the response JSON\'s usage.completion_tokens, verbatim');
+  assert.equal(released.finishReason, 'stop');
+  assert.ok(released.runMs >= 0, 'tokens/sec is the pair: duration and work bought');
+  upstreamState.mode = 'echo';
+});
+
+test('a streamed response prefers the usage trailer over the counted chunks', async () => {
+  upstreamState.mode = 'sse-usage';
+  const res = await viaProxy({ body: { model: 'small-dense', stream: true, messages: [] } });
+  assert.equal(res.status, 200);
+  await waitForSlotFree();
+  const released = lastReleased();
+  assert.equal(released.tokensOut, 42, 'the exact usage count wins over the 4 counted chunks');
+  assert.equal(released.tokens, 4, 'the progress count stays what the chunks said');
+  assert.equal(released.finishReason, 'stop');
+  upstreamState.mode = 'echo';
+});
+
+test('a streamed response without a usage trailer reports the counted chunks', async () => {
+  upstreamState.mode = 'sse-plain';
+  const res = await viaProxy({ body: { model: 'small-dense', stream: true, messages: [] } });
+  assert.equal(res.status, 200);
+  await waitForSlotFree();
+  const released = lastReleased();
+  assert.equal(released.tokensOut, 3, 'no usage trailer: the chunk count stands in');
+  assert.equal('finishReason' in released, false, 'no finish chunk seen: nothing invented');
+  upstreamState.mode = 'echo';
 });
 
 test('upstream 500 is piped to the client', async () => {

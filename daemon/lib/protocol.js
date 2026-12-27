@@ -293,11 +293,15 @@ export function handleConnection(socket, deps, initialData) {
           return;
         }
         case 'release': {
-          const { leaseId, reason } = msg;
+          const { leaseId, reason, tokensOut, finishReason } = msg;
           if (typeof leaseId !== 'string') return fail(id, 'BAD_REQUEST', 'release needs a leaseId');
           // Optional reason (e.g. the proxy's "watchdog" for a hung generation);
           // absent keeps the default "released".
-          const released = queues.release(leaseId, typeof reason === 'string' && reason !== '' ? reason : 'released');
+          // Optional outcome (the proxy's generated-token count / finish reason,
+          // read off the completed response): audited verbatim on `released`.
+          // Queues.release validates; an older client sends neither and the
+          // event is exactly what it was.
+          const released = queues.release(leaseId, typeof reason === 'string' && reason !== '' ? reason : 'released', { tokensOut, finishReason });
           return respond(id, true, { released });
         }
         case 'progress': {
